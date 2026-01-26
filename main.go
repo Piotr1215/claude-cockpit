@@ -455,19 +455,38 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Check if we're in filter mode - let textarea handle most keys
 		inFilterMode := strings.HasPrefix(m.textarea.Value(), "/")
 		if inFilterMode {
-			switch msg.String() {
-			case "esc":
+			switch msg.Type {
+			case tea.KeyEsc:
 				m.filter = ""
 				m.textarea.Reset()
 				m.selected = 0
 				m.offset = 0
 				return m, nil
-			case "enter":
-				// Apply filter and stay in filter mode
-				m.textarea, cmd = m.textarea.Update(msg)
-				return m, cmd
-			case "ctrl+c":
+			case tea.KeyEnter:
+				// Exit filter mode and execute action on selected item
+				return m.executeAction()
+			case tea.KeyCtrlC:
 				return m, tea.Quit
+			case tea.KeyUp:
+				// Navigate up while keeping filter
+				if m.selected > 0 {
+					m.selected--
+					if m.selected < m.offset {
+						m.offset = m.selected
+					}
+				}
+				return m, nil
+			case tea.KeyDown:
+				// Navigate down while keeping filter
+				filtered := m.filteredItems()
+				if m.selected < len(filtered)-1 {
+					m.selected++
+					visibleHeight := m.visibleHeight()
+					if m.selected >= m.offset+visibleHeight {
+						m.offset = m.selected - visibleHeight + 1
+					}
+				}
+				return m, nil
 			default:
 				// Pass to textarea for filter input
 				m.textarea, cmd = m.textarea.Update(msg)
@@ -561,21 +580,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "up", "k":
-			if m.selected > 0 {
-				m.selected--
-				if m.selected < m.offset {
-					m.offset = m.selected
+			// Only navigate list when list panel is focused
+			if m.focus == 0 {
+				if m.selected > 0 {
+					m.selected--
+					if m.selected < m.offset {
+						m.offset = m.selected
+					}
 				}
 			}
 			return m, nil
 
 		case "down", "j":
-			filtered := m.filteredItems()
-			if m.selected < len(filtered)-1 {
-				m.selected++
-				visibleHeight := m.visibleHeight()
-				if m.selected >= m.offset+visibleHeight {
-					m.offset = m.selected - visibleHeight + 1
+			// Only navigate list when list panel is focused
+			if m.focus == 0 {
+				filtered := m.filteredItems()
+				if m.selected < len(filtered)-1 {
+					m.selected++
+					visibleHeight := m.visibleHeight()
+					if m.selected >= m.offset+visibleHeight {
+						m.offset = m.selected - visibleHeight + 1
+					}
 				}
 			}
 			return m, nil
@@ -657,17 +682,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, fetchData()
 
 		case "g":
-			m.selected = 0
-			m.offset = 0
+			// Only navigate when list panel is focused
+			if m.focus == 0 {
+				m.selected = 0
+				m.offset = 0
+			}
 			return m, nil
 
 		case "G":
-			items := m.filteredItems()
-			if len(items) > 0 {
-				m.selected = len(items) - 1
-				visibleHeight := m.visibleHeight()
-				if m.selected >= visibleHeight {
-					m.offset = m.selected - visibleHeight + 1
+			// Only navigate when list panel is focused
+			if m.focus == 0 {
+				items := m.filteredItems()
+				if len(items) > 0 {
+					m.selected = len(items) - 1
+					visibleHeight := m.visibleHeight()
+					if m.selected >= visibleHeight {
+						m.offset = m.selected - visibleHeight + 1
+					}
 				}
 			}
 			return m, nil

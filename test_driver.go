@@ -68,9 +68,9 @@ func (d *TestDriver) keyMsg(key string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyCtrlD}
 	case "ctrl+u":
 		return tea.KeyMsg{Type: tea.KeyCtrlU}
-	case "up":
+	case "up", "arrow_up":
 		return tea.KeyMsg{Type: tea.KeyUp}
-	case "down":
+	case "down", "arrow_down":
 		return tea.KeyMsg{Type: tea.KeyDown}
 	case "left":
 		return tea.KeyMsg{Type: tea.KeyLeft}
