@@ -90,6 +90,11 @@ type model struct {
 	status     string // status filter: "", "pending", "completed"
 	focus      int    // 0=list, 1=preview
 	lastUpdate time.Time
+
+	// UI overlays
+	showHelp bool // help overlay toggle
+	showMenu bool // action menu toggle
+	menuIdx  int  // selected menu item
 }
 
 type tickMsg time.Time
@@ -100,7 +105,7 @@ type dataMsg struct {
 
 func initialModel() model {
 	ta := textarea.New()
-	ta.Placeholder = "# filter | /quit"
+	ta.Placeholder = "/ filter | q quit"
 	ta.Focus()
 	ta.CharLimit = 256
 	ta.SetWidth(80)
@@ -420,6 +425,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		// Handle overlays first
+		if m.showHelp {
+			switch msg.String() {
+			case "?", "esc", "q", "enter":
+				m.showHelp = false
+				return m, nil
+			}
+			return m, nil
+		}
+
+		if m.showMenu {
+			switch msg.String() {
+			case "esc", "x", " ":
+				m.showMenu = false
+				return m, nil
+			case "j", "down":
+				m.menuIdx = (m.menuIdx + 1) % m.menuItemCount()
+				return m, nil
+			case "k", "up":
+				m.menuIdx = (m.menuIdx - 1 + m.menuItemCount()) % m.menuItemCount()
+				return m, nil
+			case "enter":
+				return m.executeMenuAction()
+			}
+			return m, nil
+		}
+
 		switch msg.Type {
 		case tea.KeyPgDown, tea.KeyCtrlD:
 			filtered := m.filteredItems()
@@ -442,6 +474,41 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 
+		case "?":
+			m.showHelp = !m.showHelp
+			return m, nil
+
+		case "x", " ":
+			items := m.filteredItems()
+			if m.selected >= 0 && m.selected < len(items) {
+				m.showMenu = true
+				m.menuIdx = 0
+			}
+			return m, nil
+
+		case "/":
+			m.textarea.SetValue("/")
+			m.textarea.Focus()
+			return m, nil
+
+		case "o":
+			return m.openInBrowser()
+
+		case "d":
+			return m.markTaskDone()
+
+		case "[":
+			m.view = (m.view + 2) % 3
+			m.selected = 0
+			m.offset = 0
+			return m, nil
+
+		case "]":
+			m.view = (m.view + 1) % 3
+			m.selected = 0
+			m.offset = 0
+			return m, nil
+
 		case "esc":
 			if m.filter != "" {
 				m.filter = ""
@@ -455,13 +522,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			text := m.textarea.Value()
 			if strings.HasPrefix(text, "/") {
-				if text == "/quit" || text == "/q" {
-					return m, tea.Quit
-				}
-				m.textarea.Reset()
-				return m, nil
-			}
-			if strings.HasPrefix(text, "#") {
 				m.textarea.Reset()
 			}
 			return m.executeAction()
@@ -604,15 +664,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Update filter from textarea
 	text := m.textarea.Value()
-	if strings.HasPrefix(text, "#") {
+	if strings.HasPrefix(text, "/") {
 		newFilter := strings.ToLower(text[1:])
 		if newFilter != m.filter {
 			m.filter = newFilter
 			m.selected = 0
 			m.offset = 0
 		}
-	} else {
+	} else if m.filter != "" && text == "" {
 		m.filter = ""
+		m.selected = 0
+		m.offset = 0
 	}
 
 	return m, tea.Batch(cmds...)
@@ -837,9 +899,145 @@ func (m model) executeWithMode(mode string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m model) menuItemCount() int {
+	items := m.filteredItems()
+	if m.selected < 0 || m.selected >= len(items) {
+		return 0
+	}
+	item := items[m.selected]
+	switch item.Action {
+	case "LAUNCH":
+		return 3 // Launch, Autonomous, Review
+	case "RESUME":
+		return 2 // Resume, Delete session
+	case "AUTO":
+		return 2 // Launch auto, Mark done
+	case "REVIEW", "REVIEWING":
+		return 2 // Open, Mark done
+	default:
+		return 1
+	}
+}
+
+func (m model) getMenuItems() []string {
+	items := m.filteredItems()
+	if m.selected < 0 || m.selected >= len(items) {
+		return nil
+	}
+	item := items[m.selected]
+	switch item.Action {
+	case "LAUNCH":
+		return []string{"Launch session", "Launch autonomous", "Launch PR review"}
+	case "RESUME":
+		return []string{"Resume session", "Delete session"}
+	case "AUTO":
+		return []string{"Launch autonomous", "Mark task done"}
+	case "REVIEW":
+		return []string{"Start PR review", "Mark review done"}
+	case "REVIEWING":
+		return []string{"Attach to review", "Mark review done"}
+	default:
+		return []string{"Execute"}
+	}
+}
+
+func (m model) executeMenuAction() (tea.Model, tea.Cmd) {
+	m.showMenu = false
+	items := m.filteredItems()
+	if m.selected < 0 || m.selected >= len(items) {
+		return m, nil
+	}
+	item := items[m.selected]
+
+	switch item.Action {
+	case "LAUNCH":
+		switch m.menuIdx {
+		case 0:
+			return m.executeAction()
+		case 1:
+			return m.executeWithMode("AUTO")
+		case 2:
+			return m.executeWithMode("REVIEW")
+		}
+	case "RESUME":
+		switch m.menuIdx {
+		case 0:
+			return m.executeAction()
+		case 1:
+			// Delete session annotation from task
+			if item.TaskUUID != "" {
+				exec.Command("task", item.TaskUUID, "denotate", item.ID).Run()
+				return m, fetchData()
+			}
+		}
+	case "AUTO":
+		switch m.menuIdx {
+		case 0:
+			return m.executeAction()
+		case 1:
+			return m.markTaskDone()
+		}
+	case "REVIEW", "REVIEWING":
+		switch m.menuIdx {
+		case 0:
+			return m.executeAction()
+		case 1:
+			if item.TaskUUID != "" {
+				exec.Command("task", item.TaskUUID, "done").Run()
+				return m, fetchData()
+			}
+		}
+	default:
+		return m.executeAction()
+	}
+	return m, nil
+}
+
+func (m model) openInBrowser() (tea.Model, tea.Cmd) {
+	items := m.filteredItems()
+	if m.selected < 0 || m.selected >= len(items) {
+		return m, nil
+	}
+	item := items[m.selected]
+
+	var url string
+	switch item.Type {
+	case "incoming":
+		// Linear issue
+		url = "https://linear.app/issue/" + item.ID
+	case "review":
+		// PR URL is in Meta
+		url = item.Meta
+	}
+
+	if url != "" {
+		exec.Command("xdg-open", url).Start()
+	}
+	return m, nil
+}
+
+func (m model) markTaskDone() (tea.Model, tea.Cmd) {
+	items := m.filteredItems()
+	if m.selected < 0 || m.selected >= len(items) {
+		return m, nil
+	}
+	item := items[m.selected]
+
+	if item.TaskUUID != "" {
+		exec.Command("task", item.TaskUUID, "done").Run()
+		return m, fetchData()
+	}
+	return m, nil
+}
+
 func (m model) View() string {
 	if !m.ready {
 		return "Loading..."
+	}
+
+	// Render help overlay
+	if m.showHelp {
+		return m.renderHelpOverlay()
 	}
 
 	// Header
@@ -887,11 +1085,16 @@ func (m model) View() string {
 
 	panels := lipgloss.JoinHorizontal(lipgloss.Top, listPanel, previewPanel)
 
+	// Menu overlay
+	if m.showMenu {
+		panels = m.renderMenuOverlay(panels)
+	}
+
 	// Input
 	input := inputStyle.Render(m.textarea.View())
 
 	// Footer
-	footer := helpStyle.Render("j/k nav | Tab panel | Enter act | # filter | q quit")
+	footer := helpStyle.Render("j/k nav | Tab panel | Enter act | / filter | ? help | q quit")
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, panels, input, footer)
 }
@@ -916,7 +1119,7 @@ func (m model) renderList(width int) string {
 	b.WriteString(" [" + statusLabel + "]\n")
 
 	if m.filter != "" {
-		b.WriteString(filterStyle.Render("# "+m.filter) + "\n")
+		b.WriteString(filterStyle.Render("/ "+m.filter) + "\n")
 	}
 	b.WriteString("\n")
 
@@ -1088,12 +1291,108 @@ func (m model) renderPreview(width int) string {
 		b.WriteString("a      " + previewValueStyle.Render("Launch autonomous") + "\n")
 		b.WriteString("r      " + previewValueStyle.Render("Launch PR review") + "\n")
 		b.WriteString("R      " + previewValueStyle.Render("Refresh data") + "\n")
-		b.WriteString("#...   " + previewValueStyle.Render("Filter items") + "\n")
+		b.WriteString("/...   " + previewValueStyle.Render("Filter items") + "\n")
 		b.WriteString("^T     " + previewValueStyle.Render("Toggle status filter") + "\n")
 		b.WriteString("q      " + previewValueStyle.Render("Quit") + "\n")
 	}
 
 	return b.String()
+}
+
+func (m model) renderHelpOverlay() string {
+	var b strings.Builder
+
+	titleBox := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("82")).
+		Padding(1, 2).
+		Render("KEYBINDINGS")
+
+	b.WriteString(titleBox + "\n\n")
+
+	sections := []struct {
+		name  string
+		binds [][]string
+	}{
+		{"Navigation", [][]string{
+			{"j/k", "Move down/up"},
+			{"g/G", "Go to top/bottom"},
+			{"Ctrl+d/u", "Page down/up"},
+			{"Tab", "Switch panel focus"},
+			{"[/]", "Previous/next view"},
+			{"1/2/3", "Jump to view"},
+		}},
+		{"Actions", [][]string{
+			{"Enter", "Execute default action"},
+			{"x/Space", "Open action menu"},
+			{"a", "Launch autonomous mode"},
+			{"r", "Launch PR review mode"},
+			{"o", "Open in browser"},
+			{"d", "Mark task done"},
+		}},
+		{"Other", [][]string{
+			{"/", "Start filter"},
+			{"Esc", "Clear filter / quit"},
+			{"R", "Refresh data"},
+			{"Ctrl+t", "Toggle status filter"},
+			{"?", "Toggle this help"},
+			{"q", "Quit"},
+		}},
+	}
+
+	for _, section := range sections {
+		b.WriteString(sectionStyle.Render(section.name) + "\n")
+		for _, bind := range section.binds {
+			b.WriteString(fmt.Sprintf("  %-12s %s\n", bind[0], previewValueStyle.Render(bind[1])))
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString(helpStyle.Render("Press ?, Esc, or Enter to close"))
+
+	return lipgloss.Place(
+		m.width, m.height,
+		lipgloss.Center, lipgloss.Center,
+		lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(focusBorderColor).
+			Padding(1, 3).
+			Render(b.String()),
+	)
+}
+
+func (m model) renderMenuOverlay(base string) string {
+	menuItems := m.getMenuItems()
+	if len(menuItems) == 0 {
+		return base
+	}
+
+	var b strings.Builder
+	b.WriteString(sectionStyle.Render("ACTIONS") + "\n\n")
+
+	for i, item := range menuItems {
+		if i == m.menuIdx {
+			b.WriteString(selectedStyle.Render("▶ "+item) + "\n")
+		} else {
+			b.WriteString("  " + item + "\n")
+		}
+	}
+
+	b.WriteString("\n" + helpStyle.Render("Enter select | Esc close"))
+
+	menu := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(focusBorderColor).
+		Padding(1, 2).
+		Render(b.String())
+
+	return lipgloss.Place(
+		m.width, m.height-4,
+		lipgloss.Center, lipgloss.Center,
+		menu,
+		lipgloss.WithWhitespaceChars(" "),
+		lipgloss.WithWhitespaceForeground(lipgloss.Color("0")),
+	)
 }
 
 func main() {
