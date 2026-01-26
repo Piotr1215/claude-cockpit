@@ -57,14 +57,15 @@ var (
 )
 
 type cockpitItem struct {
-	ID       string // linear ID, session ID, or PR number
-	Title    string // issue title or session description
-	Repo     string // repository name (or team key for Linear)
-	Type     string // "incoming", "task", "session", "running", "review"
-	Action   string // "LAUNCH", "RESUME", "ATTACH", "AUTO"
-	Meta     string // additional context (cwd for sessions)
-	TaskUUID string // task UUID for launcher
-	LinearID string // Linear issue ID (e.g., DEVOPS-473)
+	ID          string // linear ID, session ID, or PR number
+	Title       string // issue title or session description
+	Repo        string // repository name (or team key for Linear)
+	Type        string // "incoming", "task", "session", "running", "review"
+	Action      string // "LAUNCH", "RESUME", "ATTACH", "AUTO"
+	Meta        string // additional context (cwd for sessions)
+	TaskUUID    string // task UUID for launcher
+	LinearID    string // Linear issue ID (e.g., DEVOPS-473)
+	Description string // fetched PR/issue description (lazy loaded)
 }
 
 type resumableTask struct {
@@ -96,12 +97,19 @@ type model struct {
 	showHelp bool // help overlay toggle
 	showMenu bool // action menu toggle
 	menuIdx  int  // selected menu item
+
+	// Cached data
+	descriptions map[string]string // PR URL -> description cache
 }
 
 type tickMsg time.Time
 type dataMsg struct {
 	items     []cockpitItem
 	resumable []resumableTask
+}
+type descriptionMsg struct {
+	index       int    // index in filtered items
+	description string // fetched description
 }
 
 func initialModel() model {
@@ -114,7 +122,8 @@ func initialModel() model {
 	ta.ShowLineNumbers = false
 
 	return model{
-		textarea: ta,
+		textarea:     ta,
+		descriptions: make(map[string]string),
 	}
 }
 
@@ -130,6 +139,21 @@ func tickCmd() tea.Cmd {
 	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
+}
+
+func fetchPRDescription(prURL string, index int) tea.Cmd {
+	return func() tea.Msg {
+		// Extract repo and PR number from URL like https://github.com/org/repo/pull/123
+		out, err := exec.Command("gh", "pr", "view", prURL, "--json", "body", "--jq", ".body").Output()
+		if err != nil {
+			return descriptionMsg{index: index, description: "(failed to fetch)"}
+		}
+		desc := strings.TrimSpace(string(out))
+		if desc == "" {
+			desc = "(no description)"
+		}
+		return descriptionMsg{index: index, description: desc}
+	}
 }
 
 func fetchData() tea.Cmd {
@@ -698,6 +722,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "R", "ctrl+r":
 			return m, fetchData()
 
+		case "p":
+			// Fetch PR description for review items
+			items := m.filteredItems()
+			if m.selected >= 0 && m.selected < len(items) {
+				item := items[m.selected]
+				if item.Type == "review" && item.Meta != "" {
+					idx := m.selected
+					return m, fetchPRDescription(item.Meta, idx)
+				}
+			}
+			return m, nil
+
 		case "g":
 			// Only navigate when list panel is focused
 			if m.focus == 0 {
@@ -735,6 +771,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.items = msg.items
 		m.resumable = msg.resumable
 		m.lastUpdate = time.Now()
+
+	case descriptionMsg:
+		// Store description in cache - we need to find the PR URL
+		items := m.filteredItems()
+		if msg.index >= 0 && msg.index < len(items) {
+			item := items[msg.index]
+			if item.Meta != "" {
+				m.descriptions[item.Meta] = msg.description
+			}
+		}
 	}
 
 	m.textarea, cmd = m.textarea.Update(msg)
@@ -1173,9 +1219,13 @@ func (m model) renderList(width int) string {
 		}
 		b.WriteString(" ")
 	}
-	// Only show status filter in RESUME view where it's relevant
-	if m.view == 0 && m.status != "" {
-		b.WriteString(" [" + m.status + "]")
+	// Show status filter in RESUME view
+	if m.view == 0 {
+		statusLabel := "all"
+		if m.status != "" {
+			statusLabel = m.status
+		}
+		b.WriteString(" [" + statusLabel + "]")
 	}
 	b.WriteString("\n")
 
@@ -1316,6 +1366,15 @@ func (m model) renderPreview(width int) string {
 			b.WriteString("Enter  " + actionStyle.Render("Launch autonomous worker") + "\n")
 		case "REVIEW", "REVIEWING":
 			b.WriteString("Enter  " + actionStyle.Render("Open PR review") + "\n")
+			b.WriteString("p      " + actionStyle.Render("Fetch PR description") + "\n")
+		}
+
+		// Show cached description if available
+		if desc, ok := m.descriptions[item.Meta]; ok {
+			b.WriteString("\n")
+			b.WriteString(previewLabelStyle.Render("─────────────────────") + "\n")
+			b.WriteString(sectionStyle.Render("DESCRIPTION") + "\n\n")
+			b.WriteString(wordwrap.String(desc, width-4) + "\n")
 		}
 	} else {
 		b.WriteString(previewLabelStyle.Render("No item selected") + "\n\n")
