@@ -1,14 +1,9 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
-	"regexp"
 	"strings"
 	"time"
 
@@ -40,12 +35,10 @@ var (
 			Background(lipgloss.Color("62")).
 			Foreground(lipgloss.Color("230"))
 
-	actionStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true)
-	filterStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("226")).Bold(true)
-	taskStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("229")).Bold(true)
-	sessionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	scrollStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Italic(true)
-	helpStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	actionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true)
+	filterStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("226")).Bold(true)
+	scrollStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Italic(true)
+	helpStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 
 	previewLabelStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	previewValueStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
@@ -56,17 +49,11 @@ var (
 			BorderForeground(lipgloss.Color("63"))
 )
 
-type cockpitItem struct {
-	ID          string // linear ID, session ID, or PR number
-	Title       string // issue title or session description
-	Repo        string // repository name (or team key for Linear)
-	Type        string // "incoming", "task", "session", "running", "review"
-	Action      string // "LAUNCH", "RESUME", "ATTACH", "AUTO"
-	Meta        string // additional context (cwd for sessions)
-	TaskUUID    string // task UUID for launcher
-	LinearID    string // Linear issue ID (e.g., DEVOPS-473)
-	Description string // fetched PR/issue description (lazy loaded)
-}
+// cockpitItem is just an alias for Item - everything is dynamic
+type cockpitItem = Item
+
+// Spinner frames for loading animation
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 type resumableTask struct {
 	TaskDesc string        // task description
@@ -76,21 +63,23 @@ type resumableTask struct {
 }
 
 type model struct {
-	textarea textarea.Model
-	width    int
-	height   int
-	ready    bool
+	textarea     textarea.Model
+	width        int
+	height       int
+	ready        bool
+	loading      bool // data fetch in progress
+	spinnerFrame int  // animation frame for spinner
 
 	// Cockpit data
 	items         []cockpitItem
 	resumable     []resumableTask
-	selected      int    // selected item index
-	view          int    // 0=tasks, 1=autonomous, 2=review
-	filter        string // fuzzy filter text
-	offset        int    // scroll offset
-	previewOffset int    // preview panel scroll offset
-	status        string // status filter: "", "pending", "completed"
-	focus         int    // 0=list, 1=preview
+	selected      int            // selected item index
+	view          int            // 0=tasks, 1=autonomous, 2=review
+	filter        string         // fuzzy filter text
+	offset        int            // scroll offset
+	previewOffset int            // preview panel scroll offset
+	filterIdx     map[string]int // source name -> current filter index
+	focus         int            // 0=list, 1=preview
 	lastUpdate    time.Time
 
 	// UI overlays
@@ -100,6 +89,10 @@ type model struct {
 
 	// Cached data
 	descriptions map[string]string // PR URL -> description cache
+
+	// Extensible sources (Phase 1)
+	config   *Config
+	registry *SourceRegistry
 }
 
 type tickMsg time.Time
@@ -121,9 +114,42 @@ func initialModel() model {
 	ta.SetHeight(1)
 	ta.ShowLineNumbers = false
 
+	// Load config (uses defaults if file doesn't exist)
+	cfg, err := LoadConfig(ConfigPath())
+	if err != nil || cfg == nil {
+		cfg = DefaultConfig()
+	}
+
+	// Build sources from config
+	sources := cfg.BuildSources()
+	registry := NewSourceRegistry(sources...)
+
+	// Set global registry for use in fetchData
+	globalRegistry = registry
+
+	// Initialize filters on all sources from config defaults
+	filterIdx := make(map[string]int)
+	for name, sc := range cfg.Sources {
+		if len(sc.Filters) > 0 {
+			filterIdx[name] = 0 // start at first filter
+			// Set initial filter on the source
+			for _, s := range registry.Sources() {
+				if s.Name() == name {
+					if ss, ok := s.(*ScriptSource); ok {
+						ss.SetFilter(sc.Filters[0])
+					}
+				}
+			}
+		}
+	}
+
 	return model{
 		textarea:     ta,
 		descriptions: make(map[string]string),
+		filterIdx:    filterIdx,
+		config:       cfg,
+		registry:     registry,
+		loading:      true, // start loading
 	}
 }
 
@@ -136,299 +162,42 @@ func (m model) Init() tea.Cmd {
 }
 
 func tickCmd() tea.Cmd {
-	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
+	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
 }
 
-func fetchPRDescription(prURL string, index int) tea.Cmd {
-	return func() tea.Msg {
-		// Extract repo and PR number from URL like https://github.com/org/repo/pull/123
-		out, err := exec.Command("gh", "pr", "view", prURL, "--json", "body", "--jq", ".body").Output()
-		if err != nil {
-			return descriptionMsg{index: index, description: "(failed to fetch)"}
-		}
-		desc := strings.TrimSpace(string(out))
-		if desc == "" {
-			desc = "(no description)"
-		}
-		return descriptionMsg{index: index, description: desc}
-	}
-}
-
 func fetchData() tea.Cmd {
 	return func() tea.Msg {
+		start := time.Now()
 		var items []cockpitItem
 		var resumable []resumableTask
 
-		// 1. Fetch Linear issues (incoming)
-		items = append(items, fetchLinearIssues()...)
-
-		// 2. Fetch resumable sessions from TaskWarrior
-		out, err := exec.Command("task", "rc.context:none", "export").Output()
-		if err == nil {
-			var tasks []struct {
-				UUID        string `json:"uuid"`
-				Description string `json:"description"`
-				Status      string `json:"status"`
-				Annotations []struct {
-					Description string `json:"description"`
-				} `json:"annotations"`
-			}
-			if json.Unmarshal(out, &tasks) == nil {
-				for _, task := range tasks {
-					var sessions []cockpitItem
-					for _, ann := range task.Annotations {
-						if strings.HasPrefix(ann.Description, "claude://") {
-							parts := strings.Split(ann.Description, "::")
-							if len(parts) >= 3 {
-								desc := ""
-								if len(parts) >= 4 {
-									desc = parts[3]
-								}
-								if desc == "" {
-									cwd := parts[2]
-									if lastSlash := strings.LastIndex(cwd, "/"); lastSlash >= 0 {
-										desc = cwd[lastSlash+1:]
-									} else {
-										desc = cwd
-									}
-								}
-								cwd := parts[2]
-								linearID := parts[1]
-								repo := extractRepoName(cwd)
-								if worktreePattern.MatchString(repo) {
-									teamKey := linearID
-									if idx := strings.Index(linearID, "-"); idx > 0 {
-										teamKey = linearID[:idx]
-									}
-									if resolved := resolveRepoCwd(teamKey); resolved != "" {
-										repo = extractCwdBasename(resolved)
-									}
-								}
-								sessions = append(sessions, cockpitItem{
-									ID:       ann.Description,
-									Title:    desc,
-									Repo:     repo,
-									Type:     "resumable",
-									Action:   "RESUME",
-									Meta:     cwd,
-									LinearID: linearID,
-								})
-							}
-						}
-					}
-					if len(sessions) > 0 {
-						resumable = append(resumable, resumableTask{
-							TaskDesc: task.Description,
-							TaskUUID: task.UUID,
-							Sessions: sessions,
-							Status:   task.Status,
-						})
-					}
-				}
+		// Fetch from config-based sources only
+		if globalRegistry != nil {
+			sourceItems := globalRegistry.FetchAll()
+			for _, si := range sourceItems {
+				items = append(items, itemToCockpitItem(si))
 			}
 		}
 
-		// 3. Fetch PRs for review
-		items = append(items, fetchPRs()...)
+		// Ensure spinner shows for at least 300ms
+		elapsed := time.Since(start)
+		if elapsed < 300*time.Millisecond {
+			time.Sleep(300*time.Millisecond - elapsed)
+		}
 
 		return dataMsg{items: items, resumable: resumable}
 	}
 }
 
-func fetchLinearIssues() []cockpitItem {
-	apiKey := os.Getenv("LINEAR_API_KEY")
-	if apiKey == "" {
-		return nil
-	}
+// globalRegistry holds the source registry for use in fetchData
+// This is initialized once in initialModel and doesn't change
+var globalRegistry *SourceRegistry
 
-	query := `{
-		viewer {
-			assignedIssues(filter: { state: { type: { nin: ["completed", "canceled"] } } }, first: 20) {
-				nodes {
-					identifier
-					title
-					team { key }
-				}
-			}
-		}
-	}`
-
-	payload, _ := json.Marshal(map[string]string{"query": query})
-	req, err := http.NewRequest("POST", "https://api.linear.app/graphql", bytes.NewBuffer(payload))
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("Authorization", apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-
-	var result struct {
-		Data struct {
-			Viewer struct {
-				AssignedIssues struct {
-					Nodes []struct {
-						Identifier string `json:"identifier"`
-						Title      string `json:"title"`
-						Team       struct {
-							Key string `json:"key"`
-						} `json:"team"`
-					} `json:"nodes"`
-				} `json:"assignedIssues"`
-			} `json:"viewer"`
-		} `json:"data"`
-	}
-
-	if json.Unmarshal(body, &result) != nil {
-		return nil
-	}
-
-	var items []cockpitItem
-	for _, issue := range result.Data.Viewer.AssignedIssues.Nodes {
-		items = append(items, cockpitItem{
-			ID:     issue.Identifier,
-			Title:  issue.Title,
-			Repo:   issue.Team.Key,
-			Type:   "incoming",
-			Action: "LAUNCH",
-			Meta:   "linear",
-		})
-	}
-	return items
-}
-
-func fetchPRs() []cockpitItem {
-	out, err := exec.Command("task", "project:pr-reviews", "status:pending", "export").Output()
-	if err != nil {
-		return nil
-	}
-	var tasks []map[string]any
-	if err := json.Unmarshal(out, &tasks); err != nil {
-		return nil
-	}
-	var items []cockpitItem
-	for _, t := range tasks {
-		if item, ok := parsePRTask(t); ok {
-			session := "pr-" + item.ID
-			if err := exec.Command("tmux", "has-session", "-t", session).Run(); err == nil {
-				item.Action = "REVIEWING"
-			}
-			items = append(items, item)
-		}
-	}
-	return items
-}
-
-var prURLRegex = regexp.MustCompile(`/pull/(\d+)$`)
-
-func parsePRTask(task map[string]any) (cockpitItem, bool) {
-	desc, ok := task["description"].(string)
-	if !ok || desc == "" {
-		return cockpitItem{}, false
-	}
-	repo, ok := task["repo"].(string)
-	if !ok || repo == "" {
-		return cockpitItem{}, false
-	}
-
-	var id string
-	var uuid string
-	if idNum, ok := task["id"].(float64); ok {
-		id = fmt.Sprintf("%.0f", idNum)
-	}
-	if u, ok := task["uuid"].(string); ok {
-		uuid = u
-	}
-
-	var prURL string
-	if annotations, ok := task["annotations"].([]any); ok {
-		for _, a := range annotations {
-			if ann, ok := a.(map[string]any); ok {
-				if annDesc, ok := ann["description"].(string); ok {
-					matches := prURLRegex.FindStringSubmatch(annDesc)
-					if len(matches) >= 2 {
-						prURL = annDesc
-						id = matches[1]
-						break
-					}
-				}
-			}
-		}
-	}
-
-	return cockpitItem{
-		ID:       id,
-		Title:    desc,
-		Repo:     repo,
-		Type:     "review",
-		Action:   "REVIEW",
-		Meta:     prURL,
-		TaskUUID: uuid,
-	}, true
-}
-
-var worktreePattern = regexp.MustCompile(`^[a-z]+-\d+-\d{8}-\d{6}$`)
-
-func extractRepoName(cwd string) string {
-	out, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
-	if err == nil {
-		root := strings.TrimSpace(string(out))
-		if lastSlash := strings.LastIndex(root, "/"); lastSlash >= 0 {
-			return root[lastSlash+1:]
-		}
-		return root
-	}
-	basename := extractCwdBasename(cwd)
-	if worktreePattern.MatchString(basename) {
-		parent := cwd[:strings.LastIndex(cwd, "/")]
-		if out, err := exec.Command("git", "-C", parent, "rev-parse", "--show-toplevel").Output(); err == nil {
-			root := strings.TrimSpace(string(out))
-			if lastSlash := strings.LastIndex(root, "/"); lastSlash >= 0 {
-				return root[lastSlash+1:]
-			}
-		}
-	}
-	return basename
-}
-
-func extractCwdBasename(cwd string) string {
-	if lastSlash := strings.LastIndex(cwd, "/"); lastSlash >= 0 {
-		return cwd[lastSlash+1:]
-	}
-	return cwd
-}
-
-func resolveRepoCwd(teamKey string) string {
-	home := os.Getenv("HOME")
-	repoMap := map[string]string{
-		"DOC":    "vcluster-docs",
-		"DEVOPS": "vcluster-docs",
-	}
-	repo := repoMap[strings.ToUpper(teamKey)]
-	if repo == "" {
-		repo = strings.ToLower(teamKey)
-	}
-	basePaths := []string{home + "/loft/", home + "/dev/"}
-	for _, base := range basePaths {
-		if path := base + repo; dirExists(path) {
-			return path
-		}
-	}
-	return ""
-}
-
-func dirExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
+// itemToCockpitItem just returns the Item (cockpitItem is an alias)
+func itemToCockpitItem(item Item) cockpitItem {
+	return item
 }
 
 func truncateText(text string, maxLen int) string {
@@ -573,20 +342,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.textarea.Focus()
 			return m, nil
 
-		case "o":
-			return m.openInBrowser()
-
-		case "d":
-			return m.markTaskDone()
-
 		case "[":
-			m.view = (m.view + 2) % 3
+			n := len(m.config.Views)
+			if n > 0 {
+				m.view = (m.view + n - 1) % n
+			}
 			m.selected = 0
 			m.offset = 0
 			return m, nil
 
 		case "]":
-			m.view = (m.view + 1) % 3
+			n := len(m.config.Views)
+			if n > 0 {
+				m.view = (m.view + 1) % n
+			}
 			m.selected = 0
 			m.offset = 0
 			return m, nil
@@ -647,92 +416,95 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "ctrl+t":
-			switch m.status {
-			case "":
-				m.status = "pending"
-			case "pending":
-				m.status = "completed"
-			default:
-				m.status = ""
+			// Cycle through filters for current view's source
+			if m.view >= 0 && m.view < len(m.config.Views) {
+				sourceName := m.config.Views[m.view].Source
+				if sc := m.config.GetSourceByName(sourceName); sc != nil && len(sc.Filters) > 0 {
+					if m.filterIdx == nil {
+						m.filterIdx = make(map[string]int)
+					}
+					m.filterIdx[sourceName] = (m.filterIdx[sourceName] + 1) % len(sc.Filters)
+					// Set filter on the source before fetching
+					currentFilter := sc.Filters[m.filterIdx[sourceName]]
+					for _, s := range m.registry.Sources() {
+						if s.Name() == sourceName {
+							if ss, ok := s.(*ScriptSource); ok {
+								ss.SetFilter(currentFilter)
+							}
+						}
+					}
+					m.selected = 0
+					m.offset = 0
+					m.loading = true
+					return m, fetchData()
+				}
 			}
-			m.selected = 0
-			m.offset = 0
 			return m, nil
 
 		case "left", "h":
-			if m.focus == 1 {
-				m.focus = 0
-			} else {
-				m.view = (m.view + 2) % 3
-				m.selected = 0
-				m.offset = 0
+			// Switch to previous view
+			n := len(m.config.Views)
+			if n > 0 {
+				m.view = (m.view + n - 1) % n
 			}
+			m.selected = 0
+			m.offset = 0
 			return m, nil
 
 		case "right", "l":
-			if m.focus == 0 {
-				m.focus = 1
-			} else {
-				m.view = (m.view + 1) % 3
-				m.selected = 0
-				m.offset = 0
+			// Switch to next view
+			n := len(m.config.Views)
+			if n > 0 {
+				m.view = (m.view + 1) % n
 			}
-			return m, nil
-
-		case "1":
-			m.view = 0
 			m.selected = 0
 			m.offset = 0
 			return m, nil
 
-		case "2":
-			m.view = 1
-			m.selected = 0
-			m.offset = 0
-			return m, nil
-
-		case "3":
-			m.view = 2
-			m.selected = 0
-			m.offset = 0
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+			// Switch to view by key from config
+			for i, v := range m.config.Views {
+				if v.Key == msg.String() {
+					m.view = i
+					m.selected = 0
+					m.offset = 0
+					break
+				}
+			}
 			return m, nil
 
 		case "a":
-			if m.focus == 0 {
-				items := m.filteredItems()
-				if m.selected >= 0 && m.selected < len(items) {
-					item := items[m.selected]
-					if item.Action == "LAUNCH" || item.Action == "AUTO" {
-						return m.executeWithMode("AUTO")
-					}
-				}
-			}
+			// Execute action for key "a" from config
+			return m.executeActionForKey("a")
 
-		case "r":
-			if m.focus == 0 {
-				items := m.filteredItems()
-				if m.selected >= 0 && m.selected < len(items) {
-					item := items[m.selected]
-					if item.Action == "LAUNCH" {
-						return m.executeWithMode("REVIEW")
-					}
-				}
-			}
+		case "o":
+			// Execute action for key "o" from config
+			return m.executeActionForKey("o")
 
-		case "R", "ctrl+r":
+		case "R", "r":
+			m.loading = true
 			return m, fetchData()
 
-		case "p":
-			// Fetch PR description for review items
-			items := m.filteredItems()
-			if m.selected >= 0 && m.selected < len(items) {
-				item := items[m.selected]
-				if item.Type == "review" && item.Meta != "" {
-					idx := m.selected
-					return m, fetchPRDescription(item.Meta, idx)
-				}
+		case "e":
+			// Edit config in $EDITOR
+			editor := os.Getenv("EDITOR")
+			if editor == "" {
+				editor = "vim"
 			}
-			return m, nil
+			configPath := ConfigPath()
+			cmd := exec.Command(editor, configPath)
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			cmd.Run()
+			// Reload config after edit
+			if cfg, err := LoadConfig(configPath); err == nil {
+				m.config = cfg
+				m.registry = NewSourceRegistry(cfg.BuildSources()...)
+				globalRegistry = m.registry
+			}
+			m.loading = true
+			return m, fetchData()
 
 		case "g":
 			// Only navigate when list panel is focused
@@ -765,21 +537,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ready = true
 
 	case tickMsg:
-		cmds = append(cmds, tickCmd(), fetchData())
+		// Animate spinner when loading
+		if m.loading {
+			m.spinnerFrame = (m.spinnerFrame + 1) % len(spinnerFrames)
+		}
+		// Just keep ticking for UI updates, don't auto-fetch data
+		// Use R to manually refresh
+		cmds = append(cmds, tickCmd())
 
 	case dataMsg:
 		m.items = msg.items
 		m.resumable = msg.resumable
 		m.lastUpdate = time.Now()
+		m.loading = false
 
 	case descriptionMsg:
-		// Store description in cache - we need to find the PR URL
+		// Store description in cache by item ID
 		items := m.filteredItems()
 		if msg.index >= 0 && msg.index < len(items) {
 			item := items[msg.index]
-			if item.Meta != "" {
-				m.descriptions[item.Meta] = msg.description
-			}
+			m.descriptions[item.ID] = msg.description
 		}
 	}
 
@@ -807,74 +584,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m model) filteredItems() []cockpitItem {
 	var items []cockpitItem
 
-	matchesFilter := func(item cockpitItem, taskDesc string) bool {
+	// Text filter (user search on ID and Item)
+	matchesFilter := func(item cockpitItem) bool {
 		if m.filter == "" {
 			return true
 		}
-		f := m.filter
+		f := strings.ToLower(m.filter)
 		return strings.Contains(strings.ToLower(item.ID), f) ||
-			strings.Contains(strings.ToLower(item.Title), f) ||
-			strings.Contains(strings.ToLower(item.Repo), f) ||
-			strings.Contains(strings.ToLower(taskDesc), f)
+			strings.Contains(strings.ToLower(item.Item), f)
 	}
 
-	matchesStatus := func(status string) bool {
-		if m.status == "" {
-			return true
-		}
-		return status == m.status
+	// Get source filter from view config
+	sourceFilter := ""
+	if m.view >= 0 && m.view < len(m.config.Views) {
+		sourceFilter = m.config.Views[m.view].Source
 	}
 
-	switch m.view {
-	case 0: // RESUME view - resumable sessions only
-		for _, task := range m.resumable {
-			if !matchesStatus(task.Status) {
-				continue
-			}
-			taskItem := cockpitItem{
-				ID:       task.TaskUUID,
-				Title:    task.TaskDesc,
-				Repo:     task.Sessions[0].Repo,
-				Type:     "task",
-				Action:   "LAUNCH",
-				Meta:     task.Sessions[0].Meta,
-				TaskUUID: task.TaskUUID,
-				LinearID: task.Sessions[0].LinearID,
-			}
-			if matchesFilter(taskItem, task.TaskDesc) {
-				items = append(items, taskItem)
-				for _, sess := range task.Sessions {
-					sessItem := sess
-					sessItem.Type = "session"
-					sessItem.Action = "RESUME"
-					sessItem.TaskUUID = task.TaskUUID
-					items = append(items, sessItem)
-				}
-			}
+	// Filter items by source and text filter
+	for _, item := range m.items {
+		if sourceFilter != "" && item.SourceName != sourceFilter {
+			continue
 		}
-
-	case 1: // INCOMING view - Linear issues only
-		for _, item := range m.items {
-			if item.Type == "incoming" && matchesFilter(item, "") {
-				items = append(items, item)
-			}
-		}
-
-	case 2: // REVIEW view
-		for _, item := range m.items {
-			if item.Type == "review" && matchesFilter(item, "") {
-				items = append(items, item)
-				for _, task := range m.resumable {
-					if task.TaskUUID == item.TaskUUID {
-						for _, sess := range task.Sessions {
-							sess.TaskUUID = task.TaskUUID
-							if matchesFilter(sess, task.TaskDesc) {
-								items = append(items, sess)
-							}
-						}
-					}
-				}
-			}
+		if matchesFilter(item) {
+			items = append(items, item)
 		}
 	}
 
@@ -886,168 +618,90 @@ func (m model) visibleHeight() int {
 }
 
 func (m model) executeAction() (tea.Model, tea.Cmd) {
+	return m.executeActionForKey("enter")
+}
+
+// executeActionForKey executes the action for the given key on the selected item
+func (m model) executeActionForKey(key string) (tea.Model, tea.Cmd) {
 	items := m.filteredItems()
 	if m.selected < 0 || m.selected >= len(items) {
 		return m, nil
 	}
 
 	item := items[m.selected]
-	launcher := os.Getenv("HOME") + "/.claude/scripts/__task_launcher.sh"
 
-	switch item.Action {
-	case "LAUNCH":
-		cwd := item.Meta
-		if cwd == "" {
-			cwd = resolveRepoCwd(item.Repo)
-		}
-		if cwd == "" {
-			cwd = os.Getenv("HOME")
-		}
-		session := strings.ToLower(item.ID)
-		if len(session) > 12 {
-			session = session[:12]
-		}
-		args := []string{"--session", session, "--cwd", cwd}
-		if item.TaskUUID != "" {
-			args = append(args, "--task", item.TaskUUID)
-		}
-		exec.Command(launcher, args...).Start()
-
-	case "RESUME":
-		data := strings.TrimPrefix(item.ID, "claude://")
-		parts := strings.Split(data, "::")
-		if len(parts) >= 3 {
-			sessionID := parts[0]
-			stableRef := parts[1]
-			cwd := parts[2]
-			session := "task-" + stableRef
-			args := []string{"--session", session, "--cwd", cwd, "--resume", sessionID}
-			if item.TaskUUID != "" {
-				args = append(args, "--task", item.TaskUUID)
-			}
-			exec.Command(launcher, args...).Run()
-		}
-
-	case "AUTO":
-		cwd := item.Meta
-		if cwd == "" {
-			cwd = resolveRepoCwd(item.Repo)
-		}
-		if cwd == "" || item.TaskUUID == "" {
-			return m, nil
-		}
-		session := "auto-" + item.TaskUUID[:8]
-		exec.Command(launcher, "--session", session, "--cwd", cwd, "--task", item.TaskUUID, "--auto").Run()
-
-	case "ATTACH":
-		if item.Meta != "" {
-			exec.Command("tmux", "switch-client", "-t", item.Meta).Run()
-		}
-
-	case "REVIEW":
-		if item.ID == "" {
-			return m, nil
-		}
-		repoPath := resolveRepoCwd(item.Repo)
-		if repoPath == "" {
-			repoPath = os.Getenv("HOME")
-		}
-		session := "pr-" + item.ID
-		exec.Command(launcher, "--session", session, "--cwd", repoPath, "--review", item.ID).Start()
-
-	case "REVIEWING":
-		session := "pr-" + item.ID
-		exec.Command("tmux", "switch-client", "-t", session).Run()
-	}
-
-	return m, nil
-}
-
-func (m model) executeWithMode(mode string) (tea.Model, tea.Cmd) {
-	items := m.filteredItems()
-	if m.selected < 0 || m.selected >= len(items) {
+	// Look up source config
+	sourceConfig := m.config.GetSourceByName(item.SourceName)
+	if sourceConfig == nil {
 		return m, nil
 	}
 
-	item := items[m.selected]
-	launcher := os.Getenv("HOME") + "/.claude/scripts/__task_launcher.sh"
-
-	cwd := item.Meta
-	if cwd == "" {
-		cwd = resolveRepoCwd(item.Repo)
-	}
-	if cwd == "" {
-		cwd = os.Getenv("HOME")
-	}
-
-	session := strings.ToLower(item.ID)
-	if len(session) > 12 {
-		session = session[:12]
-	}
-
-	switch mode {
-	case "AUTO":
-		session = "auto-" + session
-		args := []string{"--session", session, "--cwd", cwd, "--auto"}
-		if item.TaskUUID != "" {
-			args = append(args, "--task", item.TaskUUID)
+	// Find action for this key
+	var actionCmd string
+	for _, action := range sourceConfig.Actions {
+		if action.Key == key {
+			actionCmd = action.Command
+			break
 		}
-		exec.Command(launcher, args...).Start()
-
-	case "REVIEW":
-		session = "review-" + session
-		args := []string{"--session", session, "--cwd", cwd, "--review", item.ID}
-		if item.TaskUUID != "" {
-			args = append(args, "--task", item.TaskUUID)
-		}
-		exec.Command(launcher, args...).Start()
 	}
+	if actionCmd == "" {
+		return m, nil
+	}
+
+	// Render command template with Item (cockpitItem = Item)
+	rendered, err := RenderPrompt(actionCmd, item)
+	if err != nil {
+		return m, nil
+	}
+
+	// Execute command via bash (tmux sessions run in background)
+	cmd := exec.Command("bash", "-c", rendered)
+	cmd.Dir = item.WorkDir
+	if cmd.Dir == "" {
+		cmd.Dir = os.Getenv("HOME")
+	}
+	cmd.Start()
 
 	return m, nil
 }
 
+// menuItemCount returns the number of actions for the selected item from config
 func (m model) menuItemCount() int {
 	items := m.filteredItems()
 	if m.selected < 0 || m.selected >= len(items) {
 		return 0
 	}
 	item := items[m.selected]
-	switch item.Action {
-	case "LAUNCH":
-		return 3 // Launch, Autonomous, Review
-	case "RESUME":
-		return 2 // Resume, Delete session
-	case "AUTO":
-		return 2 // Launch auto, Mark done
-	case "REVIEW", "REVIEWING":
-		return 2 // Open, Mark done
-	default:
+	sourceConfig := m.config.GetSourceByName(item.SourceName)
+	if sourceConfig == nil {
 		return 1
 	}
+	return max(len(sourceConfig.Actions), 1)
 }
 
+// getMenuItems returns action names for the selected item from config
 func (m model) getMenuItems() []string {
 	items := m.filteredItems()
 	if m.selected < 0 || m.selected >= len(items) {
 		return nil
 	}
 	item := items[m.selected]
-	switch item.Action {
-	case "LAUNCH":
-		return []string{"Launch session", "Launch autonomous", "Launch PR review"}
-	case "RESUME":
-		return []string{"Resume session", "Delete session"}
-	case "AUTO":
-		return []string{"Launch autonomous", "Mark task done"}
-	case "REVIEW":
-		return []string{"Start PR review", "Mark review done"}
-	case "REVIEWING":
-		return []string{"Attach to review", "Mark review done"}
-	default:
+	sourceConfig := m.config.GetSourceByName(item.SourceName)
+	if sourceConfig == nil || len(sourceConfig.Actions) == 0 {
 		return []string{"Execute"}
 	}
+	var names []string
+	for _, action := range sourceConfig.Actions {
+		name := action.Name
+		if name == "" {
+			name = action.Key
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
+// executeMenuAction executes the action at menuIdx from config
 func (m model) executeMenuAction() (tea.Model, tea.Cmd) {
 	m.showMenu = false
 	items := m.filteredItems()
@@ -1055,91 +709,22 @@ func (m model) executeMenuAction() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	item := items[m.selected]
-
-	switch item.Action {
-	case "LAUNCH":
-		switch m.menuIdx {
-		case 0:
-			return m.executeAction()
-		case 1:
-			return m.executeWithMode("AUTO")
-		case 2:
-			return m.executeWithMode("REVIEW")
-		}
-	case "RESUME":
-		switch m.menuIdx {
-		case 0:
-			return m.executeAction()
-		case 1:
-			// Delete session annotation from task
-			if item.TaskUUID != "" {
-				exec.Command("task", item.TaskUUID, "denotate", item.ID).Run()
-				return m, fetchData()
-			}
-		}
-	case "AUTO":
-		switch m.menuIdx {
-		case 0:
-			return m.executeAction()
-		case 1:
-			return m.markTaskDone()
-		}
-	case "REVIEW", "REVIEWING":
-		switch m.menuIdx {
-		case 0:
-			return m.executeAction()
-		case 1:
-			if item.TaskUUID != "" {
-				exec.Command("task", item.TaskUUID, "done").Run()
-				return m, fetchData()
-			}
-		}
-	default:
+	sourceConfig := m.config.GetSourceByName(item.SourceName)
+	if sourceConfig == nil || len(sourceConfig.Actions) == 0 {
 		return m.executeAction()
 	}
-	return m, nil
-}
-
-func (m model) openInBrowser() (tea.Model, tea.Cmd) {
-	items := m.filteredItems()
-	if m.selected < 0 || m.selected >= len(items) {
-		return m, nil
-	}
-	item := items[m.selected]
-
-	var url string
-	switch item.Type {
-	case "incoming":
-		// Linear issue
-		url = "https://linear.app/issue/" + item.ID
-	case "review":
-		// PR URL is in Meta
-		url = item.Meta
-	}
-
-	if url != "" {
-		exec.Command("xdg-open", url).Start()
-	}
-	return m, nil
-}
-
-func (m model) markTaskDone() (tea.Model, tea.Cmd) {
-	items := m.filteredItems()
-	if m.selected < 0 || m.selected >= len(items) {
-		return m, nil
-	}
-	item := items[m.selected]
-
-	if item.TaskUUID != "" {
-		exec.Command("task", item.TaskUUID, "done").Run()
-		return m, fetchData()
+	if m.menuIdx >= 0 && m.menuIdx < len(sourceConfig.Actions) {
+		return m.executeActionForKey(sourceConfig.Actions[m.menuIdx].Key)
 	}
 	return m, nil
 }
 
 func (m model) View() string {
 	if !m.ready {
-		return "Loading..."
+		if m.loading {
+			return spinnerFrames[m.spinnerFrame] + " Loading..."
+		}
+		return "Initializing..."
 	}
 
 	// Render help overlay
@@ -1149,7 +734,9 @@ func (m model) View() string {
 
 	// Header
 	header := titleStyle.Render("CLAUDE COCKPIT")
-	if !m.lastUpdate.IsZero() {
+	if m.loading {
+		header += lipgloss.NewStyle().Foreground(lipgloss.Color("226")).Bold(true).Render("  " + spinnerFrames[m.spinnerFrame] + " Loading...")
+	} else if !m.lastUpdate.IsZero() {
 		header += helpStyle.Render(fmt.Sprintf("  (updated %s)", m.lastUpdate.Format("15:04:05")))
 	}
 
@@ -1201,7 +788,7 @@ func (m model) View() string {
 	input := inputStyle.Render(m.textarea.View())
 
 	// Footer
-	footer := helpStyle.Render("j/k nav | Tab panel | Enter act | / filter | ? help | q quit")
+	footer := helpStyle.Render("j/k nav | Tab panel | Enter act | / filter | r refresh | ? help | q quit")
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, panels, input, footer)
 }
@@ -1209,9 +796,9 @@ func (m model) View() string {
 func (m model) renderList(width int) string {
 	var b strings.Builder
 
-	// Tab bar
-	tabs := []string{"1:RESUME", "2:INCOMING", "3:PRS"}
-	for i, tab := range tabs {
+	// Tab bar from config
+	for i, view := range m.config.Views {
+		tab := view.Key + ":" + view.Name
 		if i == m.view {
 			b.WriteString(activeTabStyle.Render("[" + tab + "]"))
 		} else {
@@ -1219,15 +806,17 @@ func (m model) renderList(width int) string {
 		}
 		b.WriteString(" ")
 	}
-	// Show status filter in RESUME view
-	if m.view == 0 {
-		statusLabel := "all"
-		if m.status != "" {
-			statusLabel = m.status
-		}
-		b.WriteString(" [" + statusLabel + "]")
-	}
 	b.WriteString("\n")
+
+	// Show loading indicator prominently
+	if m.loading {
+		spinner := spinnerFrames[m.spinnerFrame]
+		b.WriteString("\n")
+		b.WriteString(lipgloss.NewStyle().
+			Foreground(lipgloss.Color("226")).
+			Bold(true).
+			Render(spinner+" LOADING...") + "\n\n")
+	}
 
 	if m.filter != "" {
 		b.WriteString(filterStyle.Render("/ "+m.filter) + "\n")
@@ -1235,18 +824,7 @@ func (m model) renderList(width int) string {
 	b.WriteString("\n")
 
 	items := m.filteredItems()
-
-	// Column widths
-	itemWidth := width - 6
-	repoWidth := itemWidth * 20 / 100
-	titleWidth := itemWidth - repoWidth - 10
-	if repoWidth < 8 {
-		repoWidth = 8
-	}
-	if titleWidth < 20 {
-		titleWidth = 20
-	}
-	sessionTitleWidth := titleWidth - 4
+	titleWidth := width - 6
 
 	// Scrolling
 	visibleHeight := m.visibleHeight()
@@ -1262,8 +840,12 @@ func (m model) renderList(width int) string {
 		b.WriteString(scrollStyle.Render(fmt.Sprintf("↑ %d more\n", offset)))
 	}
 
-	// Render items
+	// Render items - columns: ID | description | action
 	rendered := 0
+	idColWidth := 18     // fixed ID column (fits DEVOPS-XXX, DOC-XXXX)
+	actionColWidth := 10 // fixed action column
+	descColWidth := titleWidth - idColWidth - actionColWidth - 4
+
 	for idx, item := range items {
 		if idx < offset {
 			continue
@@ -1272,38 +854,34 @@ func (m model) renderList(width int) string {
 			break
 		}
 
-		// Render item
-		displayTitle := item.Title
-		if item.LinearID != "" {
-			displayTitle = item.LinearID + " " + item.Title
-		}
-		title := truncateText(displayTitle, titleWidth)
-		isSelected := idx == m.selected
-
-		var itemLine string
-		style := itemStyle
-		if item.Type == "session" {
-			sessionTitle := truncateText(item.Title, sessionTitleWidth)
-			itemLine = fmt.Sprintf("  ↳ %-*s %s", sessionTitleWidth, sessionTitle, item.Action)
-			style = sessionStyle
-		} else {
-			repo := truncateText(item.Repo, repoWidth)
-			itemLine = fmt.Sprintf("%-*s %-*s %s", repoWidth, repo, titleWidth, title, item.Action)
-			if item.Type == "task" {
-				style = taskStyle
+		// Get default action name
+		defaultAction := ""
+		if sc := m.config.GetSourceByName(item.SourceName); sc != nil && len(sc.Actions) > 0 {
+			defaultAction = sc.Actions[0].Name
+			if defaultAction == "" {
+				defaultAction = sc.Actions[0].Key
 			}
 		}
 
+		// Format columns
+		idStr := truncateText(item.ID, idColWidth)
+		descStr := truncateText(item.Item, descColWidth)
+		actionStr := truncateText(defaultAction, actionColWidth)
+
+		// Pad columns
+		idCol := fmt.Sprintf("%-*s", idColWidth, idStr)
+		descCol := fmt.Sprintf("%-*s", descColWidth, descStr)
+		actionCol := actionStyle.Render(actionStr)
+
+		line := fmt.Sprintf("%s %s %s", idCol, descCol, actionCol)
+		isSelected := idx == m.selected
+
 		if isSelected {
-			b.WriteString(selectedStyle.Render("▶ "+itemLine) + "\n")
+			b.WriteString(selectedStyle.Render("▶ "+line) + "\n")
 		} else {
-			b.WriteString(style.Render("  "+itemLine) + "\n")
+			b.WriteString(itemStyle.Render("  "+line) + "\n")
 		}
 		rendered++
-	}
-
-	if len(items) == 0 {
-		b.WriteString(itemStyle.Render("(no items)") + "\n")
 	}
 
 	remaining := len(items) - offset - visibleHeight
@@ -1326,70 +904,66 @@ func (m model) renderPreview(width int) string {
 	if m.selected >= 0 && m.selected < len(items) {
 		item := items[m.selected]
 
-		// Title
-		title := item.Title
-		if item.LinearID != "" {
-			title = item.LinearID + "\n" + item.Title
-		}
-		b.WriteString(previewTitleStyle.Render(wordwrap.String(title, width-4)) + "\n\n")
+		// Item display
+		b.WriteString(previewTitleStyle.Render(wordwrap.String(item.Item, width-4)) + "\n\n")
 
-		// Metadata
-		b.WriteString(previewLabelStyle.Render("Type:   ") + previewValueStyle.Render(item.Type) + "\n")
-		b.WriteString(previewLabelStyle.Render("Repo:   ") + previewValueStyle.Render(item.Repo) + "\n")
-		b.WriteString(previewLabelStyle.Render("Action: ") + actionStyle.Render(item.Action) + "\n")
-
-		if item.Meta != "" && item.Meta != "linear" {
-			b.WriteString(previewLabelStyle.Render("Path:   ") + previewValueStyle.Render(truncateText(item.Meta, width-10)) + "\n")
+		// Generic metadata
+		b.WriteString(previewLabelStyle.Render("ID:     ") + previewValueStyle.Render(item.ID) + "\n")
+		b.WriteString(previewLabelStyle.Render("Source: ") + previewValueStyle.Render(item.SourceName) + "\n")
+		if item.WorkDir != "" {
+			b.WriteString(previewLabelStyle.Render("Dir:    ") + previewValueStyle.Render(truncateText(item.WorkDir, width-10)) + "\n")
 		}
-		if item.TaskUUID != "" {
-			taskID := item.TaskUUID
-			if len(taskID) > 8 {
-				taskID = taskID[:8] + "..."
+
+		// Show source script and filters
+		sourceConfig := m.config.GetSourceByName(item.SourceName)
+		if sourceConfig != nil {
+			if sourceConfig.Script != "" {
+				b.WriteString(previewLabelStyle.Render("Script: ") + previewValueStyle.Render(truncateText(sourceConfig.Script, width-10)) + "\n")
 			}
-			b.WriteString(previewLabelStyle.Render("Task:   ") + previewValueStyle.Render(taskID) + "\n")
+			if len(sourceConfig.Filters) > 0 {
+				filterIdx := m.filterIdx[item.SourceName]
+				currentFilter := sourceConfig.Filters[filterIdx]
+				b.WriteString(previewLabelStyle.Render("Filter: ") + actionStyle.Render(currentFilter) + previewLabelStyle.Render(" (ctrl+t to cycle)") + "\n")
+			}
 		}
 
 		b.WriteString("\n")
 		b.WriteString(previewLabelStyle.Render("─────────────────────") + "\n\n")
 
-		// Action hints
-		switch item.Action {
-		case "LAUNCH":
-			b.WriteString("Enter  " + actionStyle.Render("Launch standard session") + "\n")
-			b.WriteString("a      " + actionStyle.Render("Launch autonomous mode") + "\n")
-			b.WriteString("r      " + actionStyle.Render("Launch PR review mode") + "\n")
-		case "RESUME":
-			b.WriteString("Enter  " + actionStyle.Render("Resume this session") + "\n")
-		case "ATTACH":
-			b.WriteString("Enter  " + actionStyle.Render("Attach to tmux session") + "\n")
-		case "AUTO":
-			b.WriteString("Enter  " + actionStyle.Render("Launch autonomous worker") + "\n")
-		case "REVIEW", "REVIEWING":
-			b.WriteString("Enter  " + actionStyle.Render("Open PR review") + "\n")
-			b.WriteString("p      " + actionStyle.Render("Fetch PR description") + "\n")
+		// Actions from config - show rendered commands
+		b.WriteString(sectionStyle.Render("ACTIONS") + "\n\n")
+		if sourceConfig != nil && len(sourceConfig.Actions) > 0 {
+			for _, action := range sourceConfig.Actions {
+				name := action.Name
+				if name == "" {
+					name = action.Key
+				}
+				b.WriteString(fmt.Sprintf("%-6s %s\n", action.Key, actionStyle.Render(name)))
+				// Show rendered command
+				rendered, err := RenderPrompt(action.Command, item)
+				if err == nil {
+					cmdDisplay := truncateText(rendered, width-8)
+					b.WriteString(previewLabelStyle.Render("       → "+cmdDisplay) + "\n")
+				}
+			}
+		} else {
+			b.WriteString(previewLabelStyle.Render("(no actions configured)") + "\n")
 		}
-
-		// Show cached description if available
-		if desc, ok := m.descriptions[item.Meta]; ok {
-			b.WriteString("\n")
-			b.WriteString(previewLabelStyle.Render("─────────────────────") + "\n")
-			b.WriteString(sectionStyle.Render("DESCRIPTION") + "\n\n")
-			b.WriteString(wordwrap.String(desc, width-4) + "\n")
-		}
+		b.WriteString("\n")
+		b.WriteString(previewLabelStyle.Render("e      ") + previewValueStyle.Render("Edit config") + "\n")
 	} else {
 		b.WriteString(previewLabelStyle.Render("No item selected") + "\n\n")
 		b.WriteString(previewLabelStyle.Render("─────────────────────") + "\n\n")
 		b.WriteString(sectionStyle.Render("KEYBINDINGS") + "\n\n")
 		b.WriteString("j/k    " + previewValueStyle.Render("Navigate up/down") + "\n")
 		b.WriteString("g/G    " + previewValueStyle.Render("Go to top/bottom") + "\n")
-		b.WriteString("1/2/3  " + previewValueStyle.Render("Switch views") + "\n")
+		b.WriteString("[/]    " + previewValueStyle.Render("Switch views") + "\n")
 		b.WriteString("Tab    " + previewValueStyle.Render("Switch panel focus") + "\n")
 		b.WriteString("Enter  " + previewValueStyle.Render("Execute action") + "\n")
-		b.WriteString("a      " + previewValueStyle.Render("Launch autonomous") + "\n")
-		b.WriteString("r      " + previewValueStyle.Render("Launch PR review") + "\n")
+		b.WriteString("x      " + previewValueStyle.Render("Action menu") + "\n")
 		b.WriteString("R      " + previewValueStyle.Render("Refresh data") + "\n")
 		b.WriteString("/...   " + previewValueStyle.Render("Filter items") + "\n")
-		b.WriteString("^T     " + previewValueStyle.Render("Toggle status filter") + "\n")
+		b.WriteString("?      " + previewValueStyle.Render("Help") + "\n")
 		b.WriteString("q      " + previewValueStyle.Render("Quit") + "\n")
 	}
 

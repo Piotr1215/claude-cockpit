@@ -20,6 +20,22 @@ func NewTestDriver(t *testing.T) *TestDriver {
 	m.width = 120
 	m.height = 40
 	m.ready = true
+
+	// Set up test config with views that show all items (no source filter)
+	m.config = &Config{
+		Sources: map[string]SourceConfig{
+			"test": {
+				Actions: []ActionConfig{
+					{Key: "enter", Name: "execute"},
+				},
+			},
+		},
+		Views: []ViewConfig{
+			{Name: "ALL", Key: "1", Source: ""},      // No source filter - shows all
+			{Name: "TEST", Key: "2", Source: "test"}, // Filter by test source
+		},
+	}
+
 	return &TestDriver{t: t, model: m}
 }
 
@@ -139,10 +155,11 @@ func (d *TestDriver) AssertTextareaContains(substr string) *TestDriver {
 	return d
 }
 
-// AssertStatus checks status filter value
-func (d *TestDriver) AssertStatus(expected string) *TestDriver {
-	if d.model.status != expected {
-		d.t.Errorf("AssertStatus: got %q, want %q", d.model.status, expected)
+// AssertFilterIdx checks filter index for a source
+func (d *TestDriver) AssertFilterIdx(source string, expected int) *TestDriver {
+	got := d.model.filterIdx[source]
+	if got != expected {
+		d.t.Errorf("AssertFilterIdx[%s]: got %d, want %d", source, got, expected)
 	}
 	return d
 }
@@ -214,7 +231,7 @@ func (d *TestDriver) AssertSelectedItem(matcher func(cockpitItem) bool, desc str
 	}
 	item := items[d.model.selected]
 	if !matcher(item) {
-		d.t.Errorf("AssertSelectedItem: item does not match: %s (got: ID=%q Title=%q)", desc, item.ID, item.Title)
+		d.t.Errorf("AssertSelectedItem: item does not match: %s (got: ID=%q Item=%q)", desc, item.ID, item.Item)
 	}
 	return d
 }
@@ -226,11 +243,11 @@ func (d *TestDriver) AssertSelectedItemID(expected string) *TestDriver {
 	}, fmt.Sprintf("ID == %q", expected))
 }
 
-// AssertSelectedItemType checks selected item type
-func (d *TestDriver) AssertSelectedItemType(expected string) *TestDriver {
+// AssertSelectedItemSource checks selected item source
+func (d *TestDriver) AssertSelectedItemSource(expected string) *TestDriver {
 	return d.AssertSelectedItem(func(i cockpitItem) bool {
-		return i.Type == expected
-	}, fmt.Sprintf("Type == %q", expected))
+		return i.SourceName == expected
+	}, fmt.Sprintf("Source == %q", expected))
 }
 
 // ============================================

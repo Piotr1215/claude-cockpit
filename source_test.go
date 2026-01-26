@@ -1,0 +1,100 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestScriptSource_Fetch(t *testing.T) {
+	// Create a temp script that outputs JSON with new format
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "source.sh")
+
+	script := `#!/bin/bash
+cat <<'EOF'
+[
+  {"id": "1", "item": "Task One", "workdir": "/home/user/project1"},
+  {"id": "2", "item": "Task Two", "workdir": "/home/user/project2"}
+]
+EOF
+`
+	os.WriteFile(scriptPath, []byte(script), 0755)
+
+	source := NewScriptSource("test", scriptPath, nil)
+	items, err := source.Fetch()
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	if len(items) != 2 {
+		t.Errorf("Expected 2 items, got %d", len(items))
+	}
+
+	// Check first item
+	if items[0].ID != "1" {
+		t.Errorf("Expected ID '1', got %s", items[0].ID)
+	}
+	if items[0].Item != "Task One" {
+		t.Errorf("Expected item 'Task One', got %s", items[0].Item)
+	}
+	if items[0].WorkDir != "/home/user/project1" {
+		t.Errorf("Expected workdir '/home/user/project1', got %s", items[0].WorkDir)
+	}
+}
+
+func TestSourceRegistry_FetchAll(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "source.sh")
+
+	script := `#!/bin/bash
+echo '[{"id": "1", "item": "Test Item", "workdir": "/tmp"}]'
+`
+	os.WriteFile(scriptPath, []byte(script), 0755)
+
+	registry := NewSourceRegistry(
+		NewScriptSource("test", scriptPath, nil),
+	)
+
+	items := registry.FetchAll()
+	if len(items) != 1 {
+		t.Errorf("Expected 1 item, got %d", len(items))
+	}
+	if items[0].SourceName != "test" {
+		t.Errorf("Expected SourceName 'test', got %s", items[0].SourceName)
+	}
+}
+
+func TestNewItem(t *testing.T) {
+	item := NewItem("my-id", "my item", "/path/to/dir")
+
+	if item.ID != "my-id" {
+		t.Errorf("Expected ID 'my-id', got %s", item.ID)
+	}
+	if item.Item != "my item" {
+		t.Errorf("Expected Item 'my item', got %s", item.Item)
+	}
+	if item.WorkDir != "/path/to/dir" {
+		t.Errorf("Expected WorkDir '/path/to/dir', got %s", item.WorkDir)
+	}
+}
+
+func TestItemToCockpitItem(t *testing.T) {
+	item := NewItem("my-id", "My Display Text", "/home/user/project")
+	item.SourceName = "test-source"
+
+	ci := itemToCockpitItem(item)
+
+	if ci.ID != "my-id" {
+		t.Errorf("Expected ID my-id, got %s", ci.ID)
+	}
+	if ci.Item != "My Display Text" {
+		t.Errorf("Expected Item 'My Display Text', got %s", ci.Item)
+	}
+	if ci.WorkDir != "/home/user/project" {
+		t.Errorf("Expected WorkDir '/home/user/project', got %s", ci.WorkDir)
+	}
+	if ci.SourceName != "test-source" {
+		t.Errorf("Expected SourceName 'test-source', got %s", ci.SourceName)
+	}
+}
