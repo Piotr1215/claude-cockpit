@@ -452,6 +452,36 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// Check if we're in filter mode - let textarea handle most keys
+		inFilterMode := strings.HasPrefix(m.textarea.Value(), "/")
+		if inFilterMode {
+			switch msg.String() {
+			case "esc":
+				m.filter = ""
+				m.textarea.Reset()
+				m.selected = 0
+				m.offset = 0
+				return m, nil
+			case "enter":
+				// Apply filter and stay in filter mode
+				m.textarea, cmd = m.textarea.Update(msg)
+				return m, cmd
+			case "ctrl+c":
+				return m, tea.Quit
+			default:
+				// Pass to textarea for filter input
+				m.textarea, cmd = m.textarea.Update(msg)
+				// Update filter from textarea
+				text := m.textarea.Value()
+				if strings.HasPrefix(text, "/") {
+					m.filter = strings.ToLower(text[1:])
+					m.selected = 0
+					m.offset = 0
+				}
+				return m, cmd
+			}
+		}
+
 		switch msg.Type {
 		case tea.KeyPgDown, tea.KeyCtrlD:
 			filtered := m.filteredItems()
@@ -1258,7 +1288,11 @@ func (m model) renderPreview(width int) string {
 			b.WriteString(previewLabelStyle.Render("Path:   ") + previewValueStyle.Render(truncateText(item.Meta, width-10)) + "\n")
 		}
 		if item.TaskUUID != "" {
-			b.WriteString(previewLabelStyle.Render("Task:   ") + previewValueStyle.Render(item.TaskUUID[:8]+"...") + "\n")
+			taskID := item.TaskUUID
+			if len(taskID) > 8 {
+				taskID = taskID[:8] + "..."
+			}
+			b.WriteString(previewLabelStyle.Render("Task:   ") + previewValueStyle.Render(taskID) + "\n")
 		}
 
 		b.WriteString("\n")
