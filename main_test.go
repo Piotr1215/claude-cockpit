@@ -503,6 +503,68 @@ func TestRegression_GGRespectFocus(t *testing.T) {
 }
 
 // ============================================
+// Scrolling Tests (ctrl-d/ctrl-u)
+// ============================================
+
+func TestScroll_CtrlDMovesHalfPage(t *testing.T) {
+	items, resumable := standardTestData()
+	NewTestDriver(t).
+		WithItems(items).
+		WithResumable(resumable).
+		AssertSelected(0).
+		Press("ctrl+d").
+		Tap(func(d *TestDriver) {
+			// ctrl+d moves half page down (capped at last item)
+			if d.Model().selected == 0 {
+				t.Error("ctrl+d should move selection down")
+			}
+		})
+}
+
+func TestScroll_CtrlUMovesHalfPage(t *testing.T) {
+	items, resumable := standardTestData()
+	NewTestDriver(t).
+		WithItems(items).
+		WithResumable(resumable).
+		Press("G").      // Go to bottom
+		Press("ctrl+u"). // Half page up
+		Tap(func(d *TestDriver) {
+			if d.Model().selected >= len(d.FilteredItems())-1 {
+				t.Error("ctrl+u should move selection up")
+			}
+		})
+}
+
+func TestScroll_PreviewJKScrolls(t *testing.T) {
+	items, resumable := standardTestData()
+	NewTestDriver(t).
+		WithItems(items).
+		WithResumable(resumable).
+		Press("tab"). // Focus preview
+		AssertFocus(1).
+		AssertPreviewOffset(0).
+		Press("j").
+		AssertPreviewOffset(1).
+		Press("k").
+		AssertPreviewOffset(0)
+}
+
+func TestScroll_PreviewCtrlDScrolls(t *testing.T) {
+	items, resumable := standardTestData()
+	NewTestDriver(t).
+		WithItems(items).
+		WithResumable(resumable).
+		Press("tab"). // Focus preview
+		AssertFocus(1).
+		Press("ctrl+d").
+		Tap(func(d *TestDriver) {
+			if d.Model().previewOffset == 0 {
+				t.Error("ctrl+d should scroll preview down")
+			}
+		})
+}
+
+// ============================================
 // Edge Cases
 // ============================================
 

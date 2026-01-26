@@ -147,6 +147,14 @@ func (d *TestDriver) AssertStatus(expected string) *TestDriver {
 	return d
 }
 
+// AssertPreviewOffset checks preview scroll offset
+func (d *TestDriver) AssertPreviewOffset(expected int) *TestDriver {
+	if d.model.previewOffset != expected {
+		d.t.Errorf("AssertPreviewOffset: got %d, want %d", d.model.previewOffset, expected)
+	}
+	return d
+}
+
 // ============================================
 // Assertions - Overlays
 // ============================================

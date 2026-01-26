@@ -81,15 +81,16 @@ type model struct {
 	ready    bool
 
 	// Cockpit data
-	items      []cockpitItem
-	resumable  []resumableTask
-	selected   int    // selected item index
-	view       int    // 0=tasks, 1=autonomous, 2=review
-	filter     string // fuzzy filter text
-	offset     int    // scroll offset
-	status     string // status filter: "", "pending", "completed"
-	focus      int    // 0=list, 1=preview
-	lastUpdate time.Time
+	items         []cockpitItem
+	resumable     []resumableTask
+	selected      int    // selected item index
+	view          int    // 0=tasks, 1=autonomous, 2=review
+	filter        string // fuzzy filter text
+	offset        int    // scroll offset
+	previewOffset int    // preview panel scroll offset
+	status        string // status filter: "", "pending", "completed"
+	focus         int    // 0=list, 1=preview
+	lastUpdate    time.Time
 
 	// UI overlays
 	showHelp bool // help overlay toggle
@@ -503,18 +504,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		switch msg.Type {
 		case tea.KeyPgDown, tea.KeyCtrlD:
-			filtered := m.filteredItems()
-			visibleHeight := m.visibleHeight()
-			m.selected = min(m.selected+visibleHeight/2, len(filtered)-1)
-			if m.selected >= m.offset+visibleHeight {
-				m.offset = m.selected - visibleHeight + 1
+			halfPage := m.visibleHeight() / 2
+			if m.focus == 0 {
+				filtered := m.filteredItems()
+				m.selected = min(m.selected+halfPage, len(filtered)-1)
+				if m.selected >= m.offset+m.visibleHeight() {
+					m.offset = m.selected - m.visibleHeight() + 1
+				}
+			} else {
+				m.previewOffset += halfPage
 			}
 			return m, nil
 		case tea.KeyPgUp, tea.KeyCtrlU:
-			visibleHeight := m.visibleHeight()
-			m.selected = max(m.selected-visibleHeight/2, 0)
-			if m.selected < m.offset {
-				m.offset = m.selected
+			halfPage := m.visibleHeight() / 2
+			if m.focus == 0 {
+				m.selected = max(m.selected-halfPage, 0)
+				if m.selected < m.offset {
+					m.offset = m.selected
+				}
+			} else {
+				m.previewOffset = max(m.previewOffset-halfPage, 0)
 			}
 			return m, nil
 		}
@@ -580,20 +589,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "up", "k":
-			// Only navigate list when list panel is focused
 			if m.focus == 0 {
+				// Navigate list panel
 				if m.selected > 0 {
 					m.selected--
 					if m.selected < m.offset {
 						m.offset = m.selected
 					}
 				}
+			} else {
+				// Scroll preview panel up
+				if m.previewOffset > 0 {
+					m.previewOffset--
+				}
 			}
 			return m, nil
 
 		case "down", "j":
-			// Only navigate list when list panel is focused
 			if m.focus == 0 {
+				// Navigate list panel
 				filtered := m.filteredItems()
 				if m.selected < len(filtered)-1 {
 					m.selected++
@@ -602,6 +616,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.offset = m.selected - visibleHeight + 1
 					}
 				}
+			} else {
+				// Scroll preview panel down
+				m.previewOffset++
 			}
 			return m, nil
 
@@ -763,7 +780,7 @@ func (m model) filteredItems() []cockpitItem {
 	}
 
 	switch m.view {
-	case 0: // TASKS view
+	case 0: // RESUME view - resumable sessions only
 		for _, task := range m.resumable {
 			if !matchesStatus(task.Status) {
 				continue
@@ -776,6 +793,7 @@ func (m model) filteredItems() []cockpitItem {
 				Action:   "LAUNCH",
 				Meta:     task.Sessions[0].Meta,
 				TaskUUID: task.TaskUUID,
+				LinearID: task.Sessions[0].LinearID,
 			}
 			if matchesFilter(taskItem, task.TaskDesc) {
 				items = append(items, taskItem)
@@ -788,29 +806,11 @@ func (m model) filteredItems() []cockpitItem {
 				}
 			}
 		}
+
+	case 1: // INCOMING view - Linear issues only
 		for _, item := range m.items {
 			if item.Type == "incoming" && matchesFilter(item, "") {
 				items = append(items, item)
-			}
-		}
-
-	case 1: // AUTONOMOUS view
-		for _, task := range m.resumable {
-			if !matchesStatus(task.Status) {
-				continue
-			}
-			taskItem := cockpitItem{
-				ID:       task.TaskUUID,
-				Title:    task.TaskDesc,
-				Repo:     task.Sessions[0].Repo,
-				Type:     "task",
-				Action:   "AUTO",
-				Meta:     task.Sessions[0].Meta,
-				TaskUUID: task.TaskUUID,
-				LinearID: task.Sessions[0].LinearID,
-			}
-			if matchesFilter(taskItem, task.TaskDesc) {
-				items = append(items, taskItem)
 			}
 		}
 
@@ -1164,7 +1164,7 @@ func (m model) renderList(width int) string {
 	var b strings.Builder
 
 	// Tab bar
-	tabs := []string{"1:TASKS", "2:AUTO", "3:REVIEW"}
+	tabs := []string{"1:RESUME", "2:INCOMING", "3:PRS"}
 	for i, tab := range tabs {
 		if i == m.view {
 			b.WriteString(activeTabStyle.Render("[" + tab + "]"))
@@ -1173,11 +1173,11 @@ func (m model) renderList(width int) string {
 		}
 		b.WriteString(" ")
 	}
-	statusLabel := "all"
-	if m.status != "" {
-		statusLabel = m.status
+	// Only show status filter in RESUME view where it's relevant
+	if m.view == 0 && m.status != "" {
+		b.WriteString(" [" + m.status + "]")
 	}
-	b.WriteString(" [" + statusLabel + "]\n")
+	b.WriteString("\n")
 
 	if m.filter != "" {
 		b.WriteString(filterStyle.Render("/ "+m.filter) + "\n")
@@ -1213,44 +1213,13 @@ func (m model) renderList(width int) string {
 	}
 
 	// Render items
-	lastType := ""
 	rendered := 0
 	for idx, item := range items {
 		if idx < offset {
-			switch item.Type {
-			case "task", "session":
-				lastType = "task"
-			case "incoming":
-				lastType = "incoming"
-			}
 			continue
 		}
 		if rendered >= visibleHeight {
 			break
-		}
-
-		// Section headers for TASKS view
-		if m.view == 0 {
-			sectionName := ""
-			switch item.Type {
-			case "task", "session":
-				if lastType != "task" {
-					sectionName = "TASKS"
-				}
-				lastType = "task"
-			case "incoming":
-				if lastType != "incoming" {
-					sectionName = "INCOMING"
-				}
-				lastType = "incoming"
-			}
-			if sectionName != "" {
-				b.WriteString(sectionStyle.Render(sectionName) + "\n")
-				rendered++
-				if rendered >= visibleHeight {
-					break
-				}
-			}
 		}
 
 		// Render item
@@ -1297,7 +1266,11 @@ func (m model) renderList(width int) string {
 
 func (m model) renderPreview(width int) string {
 	var b strings.Builder
-	b.WriteString(sectionStyle.Render("PREVIEW") + "\n\n")
+	b.WriteString(sectionStyle.Render("PREVIEW"))
+	if m.previewOffset > 0 {
+		b.WriteString(scrollStyle.Render(fmt.Sprintf(" (↑%d)", m.previewOffset)))
+	}
+	b.WriteString("\n\n")
 
 	items := m.filteredItems()
 	if m.selected >= 0 && m.selected < len(items) {
