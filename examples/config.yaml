@@ -1,0 +1,50 @@
+# Claude Cockpit Configuration
+# Location: ~/.config/claude-cockpit/config.yaml
+
+# Global settings
+session_prefix: "claude"           # Default prefix for tmux session names
+resume: 'claude --resume "{{.SessionID}}"'  # Command to resume sessions
+
+# Sources: Scripts that output JSON arrays of items
+# Each source outputs: [{"id": "...", "item": "...", "workdir": "..."}]
+sources:
+  folders:
+    script: ~/.config/claude-cockpit/sources/folders.sh
+    refresh: 300                   # Auto-refresh interval in seconds (0 = manual)
+    session_pattern: "claude-{{.ID}}"  # Tmux session name pattern
+    actions:
+      - key: enter
+        name: launch
+        command: 'tmux new-window -c "{{.WorkDir}}" "claude"'
+
+  prs:
+    script: ~/.config/claude-cockpit/sources/prs.sh
+    refresh: 120
+    session_pattern: "pr-{{.ID}}"
+    filters:                       # Cycled with ctrl+t, passed as FILTER env var
+      - open
+      - review-requested
+    actions:
+      - key: enter
+        name: review
+        command: 'tmux new-session -d -s "pr-{{.ID}}" -c "{{.WorkDir}}" "claude"'
+      - key: o
+        name: open
+        command: 'xdg-open "{{.GetMeta "url"}}"'
+
+# Views: Tabs filtering items by source
+views:
+  - name: FOLDERS
+    key: "1"
+    source: folders
+
+  - name: PRS
+    key: "2"
+    source: prs
+
+# Template variables:
+#   {{.ID}}              - Item ID
+#   {{.Item}}            - Display text
+#   {{.WorkDir}}         - Working directory
+#   {{.GetMeta "key"}}   - Metadata from script
+#   {{.SessionID}}       - Session name (resume only)

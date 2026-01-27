@@ -86,4 +86,5 @@ views:
 3. One universal Item schema - fits all data
 4. All sources are scripts - any language, any data, JSON output
 
+See [examples/](examples/) for full config and source script examples.
 See [docs/design.md](docs/design.md) for architecture details.
