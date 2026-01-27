@@ -11,32 +11,23 @@ A TUI launcher for Claude sessions. Think "fzf with tabs + tmux + Claude".
 
 ## The Universal Item
 
-Everything is an Item. This schema fits any data:
+Everything is an Item. This minimal schema fits any data:
 
 ```json
 {
   "id": "unique-id",
-  "title": "Display name",
-  "type": "task|session|review|custom",
-  "workdir": "/path/to/dir",
-  "session_id": "for-resumable-sessions",
-  "meta": {
-    "url": "...",
-    "repo": "...",
-    "anything": "..."
-  }
+  "item": "Display text",
+  "workdir": "/path/to/dir"
 }
 ```
 
 Go struct:
 ```go
 type Item struct {
-    ID        string
-    Title     string
-    Type      string
-    WorkDir   string
-    SessionID string            // if set → resumable
-    Meta      map[string]string // extensible
+    ID         string `json:"id"`
+    Item       string `json:"item"`
+    WorkDir    string `json:"workdir"`
+    SourceName string `json:"-"` // set by registry
 }
 ```
 
@@ -45,21 +36,23 @@ type Item struct {
 Every source is a script that outputs JSON array of Items.
 
 ```yaml
-# config.yaml
+# ~/.config/claude-cockpit/config.yaml
 sources:
   linear:
-    script: ~/.config/cockpit/sources/linear.sh
+    script: ~/.config/claude-cockpit/sources/linear.sh
+    actions:
+      - key: enter
+        name: autonomous
+        command: 'tmux new-session -d -s "claude-{{.ID}}" ...'
 
-  taskwarrior:
-    script: ~/.config/cockpit/sources/taskwarrior.py
-
-  prs:
-    script: ~/.config/cockpit/sources/prs.sh
+  tasks:
+    script: ~/.config/claude-cockpit/sources/sessions.sh
+    filters:
+      - current
+      - workdone
 
   folders:
-    script: ~/.config/cockpit/sources/folders.sh
-    args:
-      path: ~/dev
+    script: ~/.config/claude-cockpit/sources/folders.sh
 ```
 
 Example script (`linear.sh`):
@@ -70,23 +63,19 @@ curl -s -X POST https://api.linear.app/graphql \
   -d '{"query": "..."}' \
 | jq '[.data.viewer.assignedIssues.nodes[] | {
     id: .identifier,
-    title: .title,
-    type: "incoming",
-    meta: {repo: .team.key}
+    item: .title,
+    workdir: ""
   }]'
 ```
 
 Example script (`folders.sh`):
 ```bash
 #!/bin/bash
-ls -1 "${PATH:-$HOME/dev}" | jq -R -s '
-  split("\n") | map(select(length > 0)) | map({
-    id: .,
-    title: .,
-    type: "folder",
-    workdir: (env.PATH // (env.HOME + "/dev")) + "/" + .
-  })
-'
+ls -1d ~/dev/*/ | jq -R -s 'split("\n") | map(select(length > 0)) | map({
+  id: (. | split("/") | .[-2]),
+  item: .,
+  workdir: (. | rtrimstr("/"))
+})'
 ```
 
 ## Actions = Commands
@@ -96,30 +85,17 @@ Actions are verbatim commands with Go template substitution.
 ```yaml
 sources:
   linear:
-    script: ~/.config/cockpit/sources/linear.sh
+    script: ~/.config/claude-cockpit/sources/linear.sh
     actions:
       - key: enter
-        name: launch
-        command: __claude_with_monitor.sh -- "Work on: {{.Title}}"
-
-      - key: a
         name: autonomous
-        command: __claude_with_monitor.sh -- "{{.Title}}" -- "/ops-autonomous-worker"
+        command: 'tmux new-session -d -s "claude-{{.ID}}" -c "{{.WorkDir}}" "__claude_with_monitor.sh -- \"{{.Item}}\" -- \"/ops-autonomous-worker\""'
 ```
 
 Template variables:
 - `{{.ID}}` - item ID
-- `{{.Title}}` - item title
-- `{{.Type}}` - item type
+- `{{.Item}}` - item display text
 - `{{.WorkDir}}` - working directory
-- `{{.SessionID}}` - for resume
-- `{{.GetMeta "key"}}` - metadata value
-
-Shell constructs work:
-```yaml
-command: setup.sh && claude -- "{{.Title}}"
-command: claude -- "/first" && claude -- "/second"
-```
 
 ## Architecture
 
@@ -132,56 +108,77 @@ command: claude -- "/first" && claude -- "/second"
 │   │ sources:                                │  │
 │   │   linear:                               │  │
 │   │     script: linear.sh                   │  │
-│   │     actions: [...]                      │  │
-│   │   taskwarrior:                          │  │
-│   │     script: taskwarrior.py              │  │
+│   │     filters: [current, backlog]         │  │
 │   │     actions: [...]                      │  │
 │   └─────────────────────────────────────────┘  │
 │                     │                           │
 │                     ▼                           │
 │   ┌─────────────────────────────────────────┐  │
 │   │    Script Execution (any language)      │  │
+│   │    FILTER env var passed to script      │  │
 │   │    → JSON output                        │  │
 │   └─────────────────────────────────────────┘  │
 │                     │                           │
 │                     ▼                           │
 │   ┌─────────────────────────────────────────┐  │
 │   │          Universal Items                │  │
-│   │  [{id, title, type, workdir, meta}]     │  │
+│   │  [{id, item, workdir}]                  │  │
+│   │  Tagged with SourceName                 │  │
 │   └─────────────────────────────────────────┘  │
 │                     │                           │
 │                     ▼                           │
 │   ┌─────────────────────────────────────────┐  │
 │   │             TUI Display                 │  │
-│   │   [RESUME] [INCOMING] [PRS] [CUSTOM]    │  │
+│   │   [TASKS] [LINEAR] [PRS] [FOLDERS]      │  │
+│   │   Loading spinner, filter, scroll       │  │
 │   └─────────────────────────────────────────┘  │
 │                     │                           │
 │                     ▼ (on action key)           │
 │   ┌─────────────────────────────────────────┐  │
 │   │         Command Execution               │  │
-│   │   Template → Rendered → exec            │  │
+│   │   Template → Rendered → bash -c         │  │
+│   │   (tmux sessions run in background)     │  │
 │   └─────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────┘
 ```
 
 ## Views
 
-Views filter items by type:
+Views filter items by source name:
 
 ```yaml
 views:
-  - name: RESUME
+  - name: TASKS
     key: "1"
-    filter: "type:session"
+    source: tasks
 
-  - name: INCOMING
+  - name: LINEAR
     key: "2"
-    filter: "type:incoming"
+    source: linear
 
   - name: PRS
     key: "3"
-    filter: "type:review"
+    source: prs
 ```
+
+## Keybindings
+
+| Key | Action |
+|-----|--------|
+| j/k | Navigate up/down |
+| g/G | Go to top/bottom |
+| h/l | Previous/next view |
+| 1-9 | Jump to view |
+| Tab | Switch panel focus |
+| Enter | Execute default action |
+| x/Space | Open action menu |
+| / | Start filter |
+| Esc | Clear filter / quit |
+| r | Refresh data |
+| e | Edit config |
+| ctrl+t | Cycle source filters |
+| ? | Help overlay |
+| q | Quit |
 
 ## Files
 
@@ -191,6 +188,10 @@ views:
 ├── item.go           # Universal Item struct
 ├── source.go         # Source interface + registry
 ├── script_source.go  # Script execution → Items
+├── tmux.go           # tmux session tracking
+├── sessions.go       # Session discovery for resume
+├── main_test.go      # lazygit-style UI tests
+├── test_driver.go    # Test infrastructure
 └── docs/
     └── design.md     # This file
 ```
@@ -206,24 +207,25 @@ Users write scripts in any language. Cockpit just displays and executes.
 
 ---
 
-## Implementation Status (2026-01-26)
+## Implementation Status (2026-01-27)
 
-### Done
-- [x] Config loading from YAML (`config.go`)
-- [x] Source interface and registry (`source.go`)
-- [x] Script source execution (`script_source.go`)
-- [x] Template rendering with `RenderPrompt()` (`prompt.go`)
-- [x] Universal Item with `SourceName` tagging (`item.go`)
+### Done ✓
+- [x] Config loading from YAML
+- [x] Source interface and registry
+- [x] Script source execution with FILTER env var
+- [x] Template rendering for actions
+- [x] Universal Item with SourceName tagging
 - [x] Dynamic views from config
-- [x] Config-driven action lookup (`executeActionForKey`)
-- [x] Source scripts: `linear.sh`, `prs.sh`, `sessions.sh`, `folders.sh`
+- [x] Config-driven action lookup
+- [x] Source scripts: linear.sh, prs.sh, sessions.sh, folders.sh
+- [x] Loading spinner animation
+- [x] Filter cycling (ctrl+t)
+- [x] tmux session spawning
+- [x] Manual refresh
 
 ### TODO
-- [ ] Remove legacy functions with old static fields (see main.go:677-849)
-- [ ] Fix `filteredItems()` - remove `item.Repo` reference
-- [ ] Fix `renderList()` - remove `item.LinearID`, `item.Action`, `item.Repo`
-- [ ] Fix `renderPreview()` - use `GetMeta()` instead of static fields
-- [ ] Delete or refactor: `executeWithMode`, `menuItemCount`, `getMenuItems`, `executeMenuAction`
-- [ ] Fix `openInBrowser()` - use `GetMeta("url")`
-- [ ] Delete `markTaskDone()` - TaskWarrior specific
-- [ ] Build and test end-to-end
+- [ ] Resume session selector (hierarchical view)
+- [x] Show/switch to active sessions (tmux integration)
+- [ ] Edit source scripts from UI
+- [ ] Interactive action builder
+- [x] README

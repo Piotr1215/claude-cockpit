@@ -10,9 +10,11 @@ import (
 
 // Config holds the cockpit configuration.
 type Config struct {
-	Sources map[string]SourceConfig `yaml:"sources"`
-	Prompts map[string]PromptConfig `yaml:"prompts"`
-	Views   []ViewConfig            `yaml:"views"`
+	Sources       map[string]SourceConfig `yaml:"sources"`
+	Prompts       map[string]PromptConfig `yaml:"prompts"`
+	Views         []ViewConfig            `yaml:"views"`
+	Resume        string                  `yaml:"resume"`         // global resume command template
+	SessionPrefix string                  `yaml:"session_prefix"` // tmux session name prefix for tracking
 }
 
 // PromptConfig defines a prompt template for actions.
@@ -23,13 +25,14 @@ type PromptConfig struct {
 
 // SourceConfig defines a data source.
 type SourceConfig struct {
-	Type    string            `yaml:"type"`    // builtin types: linear, taskwarrior, prs, sessions, folder, script
-	Path    string            `yaml:"path"`    // for folder source
-	Script  string            `yaml:"script"`  // for script source
-	Refresh int               `yaml:"refresh"` // refresh interval in seconds (0 = manual)
-	Filters []string          `yaml:"filters"` // available filters for ctrl+t
-	Actions []ActionConfig    `yaml:"actions"` // actions for this source
-	Args    map[string]string `yaml:"args"`    // extra args for scripts
+	Type           string            `yaml:"type"`            // builtin types: linear, taskwarrior, prs, sessions, folder, script
+	Path           string            `yaml:"path"`            // for folder source
+	Script         string            `yaml:"script"`          // for script source
+	Refresh        int               `yaml:"refresh"`         // refresh interval in seconds (0 = manual)
+	Filters        []string          `yaml:"filters"`         // available filters for ctrl+t
+	Actions        []ActionConfig    `yaml:"actions"`         // actions for this source
+	Args           map[string]string `yaml:"args"`            // extra args for scripts
+	SessionPattern string            `yaml:"session_pattern"` // tmux session name pattern (e.g., "claude-{{.ID}}")
 }
 
 // ActionConfig defines an action that can be performed on an item.

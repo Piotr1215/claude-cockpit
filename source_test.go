@@ -98,3 +98,55 @@ func TestItemToCockpitItem(t *testing.T) {
 		t.Errorf("Expected SourceName 'test-source', got %s", ci.SourceName)
 	}
 }
+
+func TestGetMeta(t *testing.T) {
+	item := Item{
+		ID:   "test",
+		Meta: map[string]string{"url": "https://example.com", "team": "DOC"},
+	}
+
+	if got := item.GetMeta("url"); got != "https://example.com" {
+		t.Errorf("GetMeta(url) = %q, want %q", got, "https://example.com")
+	}
+	if got := item.GetMeta("team"); got != "DOC" {
+		t.Errorf("GetMeta(team) = %q, want %q", got, "DOC")
+	}
+	if got := item.GetMeta("missing"); got != "" {
+		t.Errorf("GetMeta(missing) = %q, want empty", got)
+	}
+}
+
+func TestGetMeta_NilMap(t *testing.T) {
+	item := Item{ID: "test"}
+	if got := item.GetMeta("any"); got != "" {
+		t.Errorf("GetMeta on nil Meta = %q, want empty", got)
+	}
+}
+
+func TestScriptSource_FetchWithMeta(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "source.sh")
+
+	script := `#!/bin/bash
+cat <<'EOF'
+[{"id": "1", "item": "Test", "workdir": "/tmp", "meta": {"url": "https://test.com", "team": "DOC"}}]
+EOF
+`
+	os.WriteFile(scriptPath, []byte(script), 0755)
+
+	source := NewScriptSource("test", scriptPath, nil)
+	items, err := source.Fetch()
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	if len(items) != 1 {
+		t.Fatalf("Expected 1 item, got %d", len(items))
+	}
+	if items[0].GetMeta("url") != "https://test.com" {
+		t.Errorf("Meta url = %q, want %q", items[0].GetMeta("url"), "https://test.com")
+	}
+	if items[0].GetMeta("team") != "DOC" {
+		t.Errorf("Meta team = %q, want %q", items[0].GetMeta("team"), "DOC")
+	}
+}

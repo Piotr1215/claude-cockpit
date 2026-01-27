@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
+	"text/template"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textarea"
@@ -31,11 +34,13 @@ var (
 	activeTabStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true)
 
 	itemStyle     = lipgloss.NewStyle()
+	activeStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("117")) // cyan for active rows
 	selectedStyle = lipgloss.NewStyle().
 			Background(lipgloss.Color("62")).
 			Foreground(lipgloss.Color("230"))
 
 	actionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true)
+	attachStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true) // orange for attach
 	filterStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("226")).Bold(true)
 	scrollStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Italic(true)
 	helpStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
@@ -83,12 +88,14 @@ type model struct {
 	lastUpdate    time.Time
 
 	// UI overlays
-	showHelp bool // help overlay toggle
-	showMenu bool // action menu toggle
-	menuIdx  int  // selected menu item
+	showHelp  bool   // help overlay toggle
+	showMenu  bool   // action menu toggle
+	menuIdx   int    // selected menu item
+	statusMsg string // temporary status message
 
 	// Cached data
-	descriptions map[string]string // PR URL -> description cache
+	descriptions   map[string]string // PR URL -> description cache
+	activeSessions map[string]bool   // tmux sessions currently running
 
 	// Extensible sources (Phase 1)
 	config   *Config
@@ -104,6 +111,7 @@ type descriptionMsg struct {
 	index       int    // index in filtered items
 	description string // fetched description
 }
+type clearStatusMsg struct{}
 
 func initialModel() model {
 	ta := textarea.New()
@@ -144,12 +152,13 @@ func initialModel() model {
 	}
 
 	return model{
-		textarea:     ta,
-		descriptions: make(map[string]string),
-		filterIdx:    filterIdx,
-		config:       cfg,
-		registry:     registry,
-		loading:      true, // start loading
+		textarea:       ta,
+		descriptions:   make(map[string]string),
+		activeSessions: make(map[string]bool),
+		filterIdx:      filterIdx,
+		config:         cfg,
+		registry:       registry,
+		loading:        true,
 	}
 }
 
@@ -462,7 +471,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-			// Switch to view by key from config
+			if m.focus == 1 {
+				// Preview focused: resume session by number
+				idx, _ := strconv.Atoi(msg.String())
+				return m.resumeSession(idx - 1)
+			}
+			// List focused: switch view
 			for i, v := range m.config.Views {
 				if v.Key == msg.String() {
 					m.view = i
@@ -481,9 +495,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Execute action for key "o" from config
 			return m.executeActionForKey("o")
 
-		case "R", "r":
+		case "R":
 			m.loading = true
 			return m, fetchData()
+
+		case "r":
+			// Resume latest session for selected item
+			return m.resumeSession(0)
 
 		case "e":
 			// Edit config in $EDITOR
@@ -537,12 +555,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ready = true
 
 	case tickMsg:
-		// Animate spinner when loading
 		if m.loading {
 			m.spinnerFrame = (m.spinnerFrame + 1) % len(spinnerFrames)
 		}
-		// Just keep ticking for UI updates, don't auto-fetch data
-		// Use R to manually refresh
+		// Refresh active tmux sessions
+		m.activeSessions = GetActiveSessions()
 		cmds = append(cmds, tickCmd())
 
 	case dataMsg:
@@ -558,6 +575,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			item := items[msg.index]
 			m.descriptions[item.ID] = msg.description
 		}
+
+	case clearStatusMsg:
+		m.statusMsg = ""
 	}
 
 	m.textarea, cmd = m.textarea.Update(msg)
@@ -632,6 +652,24 @@ func (m model) executeActionForKey(key string) (tea.Model, tea.Cmd) {
 
 	// Look up source config
 	sourceConfig := m.config.GetSourceByName(item.SourceName)
+
+	// Check if session is active - attach instead of launch
+	sessionName := ""
+	if sourceConfig != nil && sourceConfig.SessionPattern != "" {
+		if rendered, err := RenderPrompt(sourceConfig.SessionPattern, item); err == nil {
+			sessionName = rendered
+		}
+	} else if m.config.SessionPrefix != "" {
+		sessionName = m.config.SessionPrefix + "-" + item.ID
+	}
+	if key == "enter" && sessionName != "" && m.activeSessions[sessionName] {
+		exec.Command("tmux", "switch-client", "-t", sessionName).Start()
+		m.statusMsg = "Attached: " + sessionName
+		return m, func() tea.Msg {
+			time.Sleep(2 * time.Second)
+			return clearStatusMsg{}
+		}
+	}
 	if sourceConfig == nil {
 		return m, nil
 	}
@@ -654,7 +692,7 @@ func (m model) executeActionForKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Execute command via bash (tmux sessions run in background)
+	// Execute command via bash
 	cmd := exec.Command("bash", "-c", rendered)
 	cmd.Dir = item.WorkDir
 	if cmd.Dir == "" {
@@ -662,7 +700,11 @@ func (m model) executeActionForKey(key string) (tea.Model, tea.Cmd) {
 	}
 	cmd.Start()
 
-	return m, nil
+	m.statusMsg = "Launched: " + item.ID
+	return m, func() tea.Msg {
+		time.Sleep(2 * time.Second)
+		return clearStatusMsg{}
+	}
 }
 
 // menuItemCount returns the number of actions for the selected item from config
@@ -717,6 +759,51 @@ func (m model) executeMenuAction() (tea.Model, tea.Cmd) {
 		return m.executeActionForKey(sourceConfig.Actions[m.menuIdx].Key)
 	}
 	return m, nil
+}
+
+// resumeData wraps item with session info for template rendering
+type resumeData struct {
+	Item
+	SessionID string
+}
+
+// resumeSession resumes a Claude session by index (0 = most recent)
+func (m model) resumeSession(idx int) (tea.Model, tea.Cmd) {
+	if m.config.Resume == "" {
+		return m, nil
+	}
+
+	items := m.filteredItems()
+	if m.selected < 0 || m.selected >= len(items) {
+		return m, nil
+	}
+
+	item := items[m.selected]
+	sessions := GetSessionsForPath(item.WorkDir)
+	if idx < 0 || idx >= len(sessions) {
+		return m, nil
+	}
+
+	data := resumeData{Item: item, SessionID: sessions[idx].SessionID}
+
+	tmpl, err := template.New("resume").Parse(m.config.Resume)
+	if err != nil {
+		return m, nil
+	}
+	var buf strings.Builder
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return m, nil
+	}
+
+	cmd := exec.Command("bash", "-c", buf.String())
+	cmd.Dir = item.WorkDir
+	cmd.Start()
+
+	m.statusMsg = fmt.Sprintf("Resumed: %s", item.ID)
+	return m, func() tea.Msg {
+		time.Sleep(2 * time.Second)
+		return clearStatusMsg{}
+	}
 }
 
 func (m model) View() string {
@@ -788,7 +875,12 @@ func (m model) View() string {
 	input := inputStyle.Render(m.textarea.View())
 
 	// Footer
-	footer := helpStyle.Render("j/k nav | Tab panel | Enter act | / filter | r refresh | ? help | q quit")
+	var footer string
+	if m.statusMsg != "" {
+		footer = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("10")).Render("● " + m.statusMsg)
+	} else {
+		footer = helpStyle.Render("j/k nav | Tab panel | Enter act | / filter | R refresh | ? help | q quit")
+	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, panels, input, footer)
 }
@@ -854,9 +946,25 @@ func (m model) renderList(width int) string {
 			break
 		}
 
-		// Get default action name
+		// Check if session is active using per-source pattern
+		sc := m.config.GetSourceByName(item.SourceName)
+		isActive := false
+		sessionName := ""
+		if sc != nil && sc.SessionPattern != "" {
+			if rendered, err := RenderPrompt(sc.SessionPattern, item); err == nil {
+				sessionName = rendered
+				isActive = m.activeSessions[sessionName]
+			}
+		} else if m.config.SessionPrefix != "" {
+			sessionName = m.config.SessionPrefix + "-" + item.ID
+			isActive = m.activeSessions[sessionName]
+		}
+
+		// Get default action name (changes to "attach" if session running)
 		defaultAction := ""
-		if sc := m.config.GetSourceByName(item.SourceName); sc != nil && len(sc.Actions) > 0 {
+		if isActive {
+			defaultAction = "attach"
+		} else if sc != nil && len(sc.Actions) > 0 {
 			defaultAction = sc.Actions[0].Name
 			if defaultAction == "" {
 				defaultAction = sc.Actions[0].Key
@@ -871,15 +979,30 @@ func (m model) renderList(width int) string {
 		// Pad columns
 		idCol := fmt.Sprintf("%-*s", idColWidth, idStr)
 		descCol := fmt.Sprintf("%-*s", descColWidth, descStr)
-		actionCol := actionStyle.Render(actionStr)
 
-		line := fmt.Sprintf("%s %s %s", idCol, descCol, actionCol)
+		// Different action style for attach vs launch
+		var actionCol string
+		if isActive {
+			actionCol = attachStyle.Render(actionStr)
+		} else {
+			actionCol = actionStyle.Render(actionStr)
+		}
+
 		isSelected := idx == m.selected
 
 		if isSelected {
-			b.WriteString(selectedStyle.Render("▶ "+line) + "\n")
+			prefix := "▶"
+			if isActive {
+				prefix = "●"
+			}
+			line := fmt.Sprintf("%s %s %s", idCol, descCol, actionStr)
+			b.WriteString(selectedStyle.Render(prefix+" "+line) + "\n")
+		} else if isActive {
+			line := fmt.Sprintf("%s %s %s", activeStyle.Render(idCol), activeStyle.Render(descCol), actionCol)
+			b.WriteString("● " + line + "\n")
 		} else {
-			b.WriteString(itemStyle.Render("  "+line) + "\n")
+			line := fmt.Sprintf("%s %s %s", idCol, descCol, actionCol)
+			b.WriteString("  " + line + "\n")
 		}
 		rendered++
 	}
@@ -914,16 +1037,65 @@ func (m model) renderPreview(width int) string {
 			b.WriteString(previewLabelStyle.Render("Dir:    ") + previewValueStyle.Render(truncateText(item.WorkDir, width-10)) + "\n")
 		}
 
-		// Show source script and filters
-		sourceConfig := m.config.GetSourceByName(item.SourceName)
-		if sourceConfig != nil {
-			if sourceConfig.Script != "" {
-				b.WriteString(previewLabelStyle.Render("Script: ") + previewValueStyle.Render(truncateText(sourceConfig.Script, width-10)) + "\n")
+		// Show meta fields
+		if item.Meta != nil {
+			keys := make([]string, 0, len(item.Meta))
+			for k := range item.Meta {
+				if item.Meta[k] != "" {
+					keys = append(keys, k)
+				}
 			}
-			if len(sourceConfig.Filters) > 0 {
-				filterIdx := m.filterIdx[item.SourceName]
-				currentFilter := sourceConfig.Filters[filterIdx]
-				b.WriteString(previewLabelStyle.Render("Filter: ") + actionStyle.Render(currentFilter) + previewLabelStyle.Render(" (ctrl+t to cycle)") + "\n")
+			sort.Strings(keys)
+			for _, k := range keys {
+				b.WriteString(previewLabelStyle.Render(k+": ") + previewValueStyle.Render(truncateText(item.Meta[k], width-len(k)-4)) + "\n")
+			}
+		}
+
+		// Show source filters as tabs
+		sourceConfig := m.config.GetSourceByName(item.SourceName)
+		if sourceConfig != nil && len(sourceConfig.Filters) > 0 {
+			currentIdx := m.filterIdx[item.SourceName]
+			var filterTabs strings.Builder
+			for i, f := range sourceConfig.Filters {
+				if i == currentIdx {
+					filterTabs.WriteString(activeTabStyle.Render("[" + f + "]"))
+				} else {
+					filterTabs.WriteString(tabStyle.Render(" " + f + " "))
+				}
+				filterTabs.WriteString(" ")
+			}
+			b.WriteString(previewLabelStyle.Render("Filter: ") + filterTabs.String() + previewLabelStyle.Render("(ctrl+t)") + "\n")
+		}
+
+		// Resumable sessions for this workdir
+		sessions := GetSessionsForPath(item.WorkDir)
+		if len(sessions) > 0 {
+			b.WriteString("\n")
+			b.WriteString(previewLabelStyle.Render("─────────────────────") + "\n\n")
+			b.WriteString(sectionStyle.Render("RESUMABLE SESSIONS") + "\n\n")
+
+			// Show up to 5 most recent sessions
+			maxSessions := 5
+			if len(sessions) < maxSessions {
+				maxSessions = len(sessions)
+			}
+			for i := 0; i < maxSessions; i++ {
+				s := sessions[i]
+				summary := s.Summary
+				if summary == "" {
+					summary = "(no summary)"
+				}
+				age := FormatSessionAge(s.Modified)
+				branch := s.GitBranch
+				if branch == "" {
+					branch = "HEAD"
+				}
+				line := fmt.Sprintf("%d msgs · %s · %s", s.MessageCount, age, branch)
+				b.WriteString(actionStyle.Render(fmt.Sprintf("%d.", i+1)) + " " + previewValueStyle.Render(truncateText(summary, width-6)) + "\n")
+				b.WriteString(previewLabelStyle.Render("   "+line) + "\n")
+			}
+			if len(sessions) > 5 {
+				b.WriteString(previewLabelStyle.Render(fmt.Sprintf("   +%d more\n", len(sessions)-5)))
 			}
 		}
 
@@ -949,6 +1121,12 @@ func (m model) renderPreview(width int) string {
 		} else {
 			b.WriteString(previewLabelStyle.Render("(no actions configured)") + "\n")
 		}
+
+		// Resume action (if sessions exist)
+		if len(sessions) > 0 {
+			b.WriteString(previewLabelStyle.Render("r      ") + previewValueStyle.Render("Resume latest session") + "\n")
+		}
+
 		b.WriteString("\n")
 		b.WriteString(previewLabelStyle.Render("e      ") + previewValueStyle.Render("Edit config") + "\n")
 	} else {
