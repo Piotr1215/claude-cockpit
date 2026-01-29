@@ -22,7 +22,7 @@ sources:
     refresh: 120
     session_pattern: "pr-{{.ID}}"
     filters:                       # Cycled with ctrl+t, passed as FILTER env var
-      - open
+      - open                       # String format (backward compatible)
       - review-requested
     actions:
       - key: enter
@@ -31,6 +31,32 @@ sources:
       - key: o
         name: open
         command: 'xdg-open "{{.GetMeta "url"}}"'
+
+  tasks:
+    script: ~/.config/claude-cockpit/sources/tasks.sh
+    refresh: 60
+    session_pattern: "task-{{.ID}}"
+    filters:                       # Object format with per-filter overrides
+      - name: pending
+        script: ~/.config/claude-cockpit/sources/tasks-pending.sh
+        actions:
+          - key: enter
+            name: start
+            command: 'task start {{.ID}} && tmux new-window -c "{{.WorkDir}}" "claude"'
+          - key: d
+            name: done
+            command: 'task done {{.ID}}'
+      - name: active
+        script: ~/.config/claude-cockpit/sources/tasks-active.sh
+        actions:
+          - key: enter
+            name: stop
+            command: 'task stop {{.ID}}'
+      - name: all                  # Uses source script (no override)
+    actions:                       # Default actions (used when filter has no actions)
+      - key: enter
+        name: view
+        command: 'task info {{.ID}}'
 
 # Views: Tabs filtering items by source
 views:
@@ -41,6 +67,10 @@ views:
   - name: PRS
     key: "2"
     source: prs
+
+  - name: TASKS
+    key: "3"
+    source: tasks
 
 # Template variables:
 #   {{.ID}}              - Item ID

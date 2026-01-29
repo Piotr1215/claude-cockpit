@@ -144,7 +144,8 @@ func initialModel() model {
 			for _, s := range registry.Sources() {
 				if s.Name() == name {
 					if ss, ok := s.(*ScriptSource); ok {
-						ss.SetFilter(sc.Filters[0])
+						ss.SetFilter(sc.GetFilterName(0))
+						ss.SetScriptOverride(sc.GetEffectiveScript(0))
 					}
 				}
 			}
@@ -433,12 +434,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.filterIdx = make(map[string]int)
 					}
 					m.filterIdx[sourceName] = (m.filterIdx[sourceName] + 1) % len(sc.Filters)
+					filterIdx := m.filterIdx[sourceName]
 					// Set filter on the source before fetching
-					currentFilter := sc.Filters[m.filterIdx[sourceName]]
 					for _, s := range m.registry.Sources() {
 						if s.Name() == sourceName {
 							if ss, ok := s.(*ScriptSource); ok {
-								ss.SetFilter(currentFilter)
+								ss.SetFilter(sc.GetFilterName(filterIdx))
+								ss.SetScriptOverride(sc.GetEffectiveScript(filterIdx))
 							}
 						}
 					}
@@ -674,9 +676,13 @@ func (m model) executeActionForKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// Get effective actions for current filter
+	filterIdx := m.filterIdx[item.SourceName]
+	actions := sourceConfig.GetEffectiveActions(filterIdx)
+
 	// Find action for this key
 	var actionCmd string
-	for _, action := range sourceConfig.Actions {
+	for _, action := range actions {
 		if action.Key == key {
 			actionCmd = action.Command
 			break
@@ -718,7 +724,9 @@ func (m model) menuItemCount() int {
 	if sourceConfig == nil {
 		return 1
 	}
-	return max(len(sourceConfig.Actions), 1)
+	filterIdx := m.filterIdx[item.SourceName]
+	actions := sourceConfig.GetEffectiveActions(filterIdx)
+	return max(len(actions), 1)
 }
 
 // getMenuItems returns action names for the selected item from config
@@ -729,11 +737,16 @@ func (m model) getMenuItems() []string {
 	}
 	item := items[m.selected]
 	sourceConfig := m.config.GetSourceByName(item.SourceName)
-	if sourceConfig == nil || len(sourceConfig.Actions) == 0 {
+	if sourceConfig == nil {
+		return []string{"Execute"}
+	}
+	filterIdx := m.filterIdx[item.SourceName]
+	actions := sourceConfig.GetEffectiveActions(filterIdx)
+	if len(actions) == 0 {
 		return []string{"Execute"}
 	}
 	var names []string
-	for _, action := range sourceConfig.Actions {
+	for _, action := range actions {
 		name := action.Name
 		if name == "" {
 			name = action.Key
@@ -752,11 +765,16 @@ func (m model) executeMenuAction() (tea.Model, tea.Cmd) {
 	}
 	item := items[m.selected]
 	sourceConfig := m.config.GetSourceByName(item.SourceName)
-	if sourceConfig == nil || len(sourceConfig.Actions) == 0 {
+	if sourceConfig == nil {
 		return m.executeAction()
 	}
-	if m.menuIdx >= 0 && m.menuIdx < len(sourceConfig.Actions) {
-		return m.executeActionForKey(sourceConfig.Actions[m.menuIdx].Key)
+	filterIdx := m.filterIdx[item.SourceName]
+	actions := sourceConfig.GetEffectiveActions(filterIdx)
+	if len(actions) == 0 {
+		return m.executeAction()
+	}
+	if m.menuIdx >= 0 && m.menuIdx < len(actions) {
+		return m.executeActionForKey(actions[m.menuIdx].Key)
 	}
 	return m, nil
 }
@@ -827,7 +845,6 @@ func (m model) View() string {
 		header += helpStyle.Render(fmt.Sprintf("  (updated %s)", m.lastUpdate.Format("15:04:05")))
 	}
 
-	// Calculate panel dimensions
 	totalWidth := m.width - 4
 	listWidth := totalWidth * 60 / 100
 	previewWidth := totalWidth - listWidth - 3
@@ -900,7 +917,6 @@ func (m model) renderList(width int) string {
 	}
 	b.WriteString("\n")
 
-	// Show loading indicator prominently
 	if m.loading {
 		spinner := spinnerFrames[m.spinnerFrame]
 		b.WriteString("\n")
@@ -934,8 +950,8 @@ func (m model) renderList(width int) string {
 
 	// Render items - columns: ID | description | action
 	rendered := 0
-	idColWidth := 18     // fixed ID column (fits DEVOPS-XXX, DOC-XXXX)
-	actionColWidth := 10 // fixed action column
+	idColWidth := 18
+	actionColWidth := 10
 	descColWidth := titleWidth - idColWidth - actionColWidth - 4
 
 	for idx, item := range items {
@@ -964,10 +980,14 @@ func (m model) renderList(width int) string {
 		defaultAction := ""
 		if isActive {
 			defaultAction = "attach"
-		} else if sc != nil && len(sc.Actions) > 0 {
-			defaultAction = sc.Actions[0].Name
-			if defaultAction == "" {
-				defaultAction = sc.Actions[0].Key
+		} else if sc != nil {
+			filterIdx := m.filterIdx[item.SourceName]
+			actions := sc.GetEffectiveActions(filterIdx)
+			if len(actions) > 0 {
+				defaultAction = actions[0].Name
+				if defaultAction == "" {
+					defaultAction = actions[0].Key
+				}
 			}
 		}
 
@@ -1058,9 +1078,9 @@ func (m model) renderPreview(width int) string {
 			var filterTabs strings.Builder
 			for i, f := range sourceConfig.Filters {
 				if i == currentIdx {
-					filterTabs.WriteString(activeTabStyle.Render("[" + f + "]"))
+					filterTabs.WriteString(activeTabStyle.Render("[" + f.Name + "]"))
 				} else {
-					filterTabs.WriteString(tabStyle.Render(" " + f + " "))
+					filterTabs.WriteString(tabStyle.Render(" " + f.Name + " "))
 				}
 				filterTabs.WriteString(" ")
 			}
@@ -1102,10 +1122,15 @@ func (m model) renderPreview(width int) string {
 		b.WriteString("\n")
 		b.WriteString(previewLabelStyle.Render("─────────────────────") + "\n\n")
 
-		// Actions from config - show rendered commands
+		// Actions from config - show rendered commands (filter-specific)
 		b.WriteString(sectionStyle.Render("ACTIONS") + "\n\n")
-		if sourceConfig != nil && len(sourceConfig.Actions) > 0 {
-			for _, action := range sourceConfig.Actions {
+		filterIdx := m.filterIdx[item.SourceName]
+		actions := []ActionConfig{}
+		if sourceConfig != nil {
+			actions = sourceConfig.GetEffectiveActions(filterIdx)
+		}
+		if len(actions) > 0 {
+			for _, action := range actions {
 				name := action.Name
 				if name == "" {
 					name = action.Key

@@ -150,3 +150,50 @@ EOF
 		t.Errorf("Meta team = %q, want %q", items[0].GetMeta("team"), "DOC")
 	}
 }
+
+func TestScriptSource_ScriptOverride(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Default script
+	defaultScript := filepath.Join(tmpDir, "default.sh")
+	os.WriteFile(defaultScript, []byte(`#!/bin/bash
+echo '[{"id": "default", "item": "Default Item", "workdir": "/tmp"}]'
+`), 0755)
+
+	// Override script
+	overrideScript := filepath.Join(tmpDir, "override.sh")
+	os.WriteFile(overrideScript, []byte(`#!/bin/bash
+echo '[{"id": "override", "item": "Override Item", "workdir": "/tmp"}]'
+`), 0755)
+
+	source := NewScriptSource("test", defaultScript, nil)
+
+	// Fetch with default script
+	items, err := source.Fetch()
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if items[0].ID != "default" {
+		t.Errorf("Expected ID 'default', got %s", items[0].ID)
+	}
+
+	// Set override and fetch again
+	source.SetScriptOverride(overrideScript)
+	items, err = source.Fetch()
+	if err != nil {
+		t.Fatalf("Fetch with override failed: %v", err)
+	}
+	if items[0].ID != "override" {
+		t.Errorf("Expected ID 'override', got %s", items[0].ID)
+	}
+
+	// Clear override and verify default is used again
+	source.SetScriptOverride("")
+	items, err = source.Fetch()
+	if err != nil {
+		t.Fatalf("Fetch after clear failed: %v", err)
+	}
+	if items[0].ID != "default" {
+		t.Errorf("Expected ID 'default' after clear, got %s", items[0].ID)
+	}
+}

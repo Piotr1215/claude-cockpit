@@ -23,13 +23,34 @@ type PromptConfig struct {
 	Template string `yaml:"template"` // Go template string
 }
 
+// FilterConfig defines a filter that can have its own script and actions.
+// Supports both string format (backward compatible) and object format.
+type FilterConfig struct {
+	Name    string         `yaml:"name"`
+	Script  string         `yaml:"script"`  // optional: override source script
+	Actions []ActionConfig `yaml:"actions"` // optional: override source actions
+}
+
+// UnmarshalYAML handles both string and object filter formats.
+func (f *FilterConfig) UnmarshalYAML(value *yaml.Node) error {
+	// Try string first (backward compatible)
+	if value.Kind == yaml.ScalarNode {
+		f.Name = value.Value
+		return nil
+	}
+
+	// Object format
+	type rawFilter FilterConfig
+	return value.Decode((*rawFilter)(f))
+}
+
 // SourceConfig defines a data source.
 type SourceConfig struct {
 	Type           string            `yaml:"type"`            // builtin types: linear, taskwarrior, prs, sessions, folder, script
 	Path           string            `yaml:"path"`            // for folder source
 	Script         string            `yaml:"script"`          // for script source
 	Refresh        int               `yaml:"refresh"`         // refresh interval in seconds (0 = manual)
-	Filters        []string          `yaml:"filters"`         // available filters for ctrl+t
+	Filters        []FilterConfig    `yaml:"filters"`         // available filters for ctrl+t
 	Actions        []ActionConfig    `yaml:"actions"`         // actions for this source
 	Args           map[string]string `yaml:"args"`            // extra args for scripts
 	SessionPattern string            `yaml:"session_pattern"` // tmux session name pattern (e.g., "claude-{{.ID}}")
@@ -148,6 +169,36 @@ func (c *Config) GetSourceByName(name string) *SourceConfig {
 		return &sc
 	}
 	return nil
+}
+
+// GetFilterName returns the filter name at the given index.
+func (sc *SourceConfig) GetFilterName(idx int) string {
+	if idx < 0 || idx >= len(sc.Filters) {
+		return ""
+	}
+	return sc.Filters[idx].Name
+}
+
+// GetEffectiveScript returns the script for the given filter index.
+// Returns the filter's script if set, otherwise the source's script.
+func (sc *SourceConfig) GetEffectiveScript(filterIdx int) string {
+	if filterIdx >= 0 && filterIdx < len(sc.Filters) {
+		if sc.Filters[filterIdx].Script != "" {
+			return sc.Filters[filterIdx].Script
+		}
+	}
+	return sc.Script
+}
+
+// GetEffectiveActions returns the actions for the given filter index.
+// Returns the filter's actions if set, otherwise the source's actions.
+func (sc *SourceConfig) GetEffectiveActions(filterIdx int) []ActionConfig {
+	if filterIdx >= 0 && filterIdx < len(sc.Filters) {
+		if len(sc.Filters[filterIdx].Actions) > 0 {
+			return sc.Filters[filterIdx].Actions
+		}
+	}
+	return sc.Actions
 }
 
 // BuildSources creates Source instances from the config.
